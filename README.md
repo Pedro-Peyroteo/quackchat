@@ -270,13 +270,28 @@ Phase 2 additions, observed in local runs:
 - A wrong password fails locally, before connecting.
 - After a relay restart, login fails with `Unknown identity`.
 
-Runnable checks (after `mvn test-compile`; in PowerShell, quote the classpath
-and use `;` as the separator):
+Runnable checks, after building them:
 
 ```sh
+mvn test-compile
+```
+
+**Linux (Bash)**
+
+```bash
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.shared.crypto.SignaturesCheck
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.shared.crypto.PasswordEncryptionCheck
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.client.IdentityStoreCheck
+```
+
+**Windows (PowerShell)**
+
+On Windows the classpath separator is `;`, and the classpath must be quoted.
+
+```powershell
+java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.shared.crypto.SignaturesCheck
+java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.shared.crypto.PasswordEncryptionCheck
+java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.client.IdentityStoreCheck
 ```
 
 Not yet exercised:
