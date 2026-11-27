@@ -4,13 +4,16 @@ import pt.ua.si.quackchat.shared.crypto.KeyEnvelopes;
 import pt.ua.si.quackchat.shared.crypto.Signatures;
 import pt.ua.si.quackchat.shared.protocol.*;
 
+import java.io.BufferedReader;
 import java.io.Console;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -20,28 +23,36 @@ import java.security.PublicKey;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.Map;
 
 public class ClientMain {
     // Password source when no interactive terminal is available (decision D4).
     private static final String PASSWORD_VARIABLE = "QUACKCHAT_CLIENT_PASSWORD";
 
+    private static final String HELP = """
+            Commands:
+              /msg <contact> <text>  send an encrypted, signed message
+              /help                  show this list
+              /quit                  disconnect and exit""";
+
     /**
-     * Starts as a registered identity and optionally sends one protected message.
+     * Starts as a registered identity and runs an interactive chat (D12).
      *
      * The client reads the relay's public key from keys/relay.cer and asks
      * for the identity's password. If clients/&lt;identity&gt;/identity.bin
      * exists, it loads and checks that file, then logs in by signing a fresh
      * relay challenge. Otherwise it generates new Ed25519 and RSA key pairs,
-     * registers, and saves them to that file. With a contact, it then
-     * discovers and verifies that contact's credential and sends one
-     * encrypted, signed message. It stays connected and displays verified
-     * incoming messages until stopped.
+     * registers, and saves them to that file. It then reads commands
+     * (/msg, /help, /quit) and displays verified incoming messages until
+     * /quit, Ctrl+C, or the relay ends the connection.
      *
      * A wrong password, a modified identity file, a rejected login or a
-     * network failure ends the client with a one-line error and exit code 1.
+     * network failure during start-up ends the client with a one-line error
+     * and exit code 1.
      *
-     * @param args {@code [host] [port] [identity] [contact] [message]};
+     * @param args {@code [host] [port] [identity]};
      *             defaults are localhost, 5000 and "alice"
      * @throws IllegalArgumentException if too many arguments are supplied
      *                                  or the port is invalid
@@ -61,10 +72,10 @@ public class ClientMain {
      * Runs the client; see {@link #main(String[])}.
      */
     private static void run(String[] args) throws IOException, GeneralSecurityException {
-        // Accept an optional host, port, identity, contact and message.
-        if (args.length > 5) {
+        // Accept an optional host, port and identity; messages are typed as commands.
+        if (args.length > 3) {
             throw new IllegalArgumentException(
-                    "Usage: ClientMain [host] [port] [identity] [contact] [message]");
+                    "Usage: ClientMain [host] [port] [identity]");
         }
 
         String host = args.length >= 1
@@ -72,17 +83,8 @@ public class ClientMain {
         int port = args.length >= 2
                 ? parsePort(args[1]) : ProtocolConfig.DEFAULT_RELAY_PORT;
         String identity = args.length >= 3 ? args[2] : "alice";
-        String contact = args.length >= 4 ? args[3] : null;
 
-        // Preserve the existing greeting when no message argument is supplied.
-        String messageText = args.length == 5
-                ? args[4]
-                : "Hello, " + contact + "!";
-
-        // Validate the names before asking for a password or connecting.
-        if (contact != null) {
-            DiscoveryCodec.encodeRequest(contact);
-        }
+        // Validate the name before asking for a password or connecting.
         Path identityFile = IdentityStore.pathFor(identity);
 
         PublicKey trustedRelayKey = loadTrustedRelayKey();
@@ -131,13 +133,23 @@ public class ClientMain {
                     ClientInbox inbox = new ClientInbox(
                             identity, me.encryptionKeys().getPrivate(), trustedRelayKey);
 
-                    if (contact != null) {
-                        sendMessage(in, out, inbox, me, contact, messageText, trustedRelayKey);
-                    }
+                    // From here on, only the link's reader thread reads the connection.
+                    RelayLink link = new RelayLink(conn, in, out, inbox);
+                    link.start();
 
-                    // Both senders and recipients remain available for incoming messages.
-                    System.out.println("[*] Waiting for messages; press Ctrl+C to stop");
-                    inbox.listen(in);
+                    // Commands run on a daemon thread: when the connection
+                    // ends, the main thread returns and the client exits even
+                    // if that thread is still waiting for keyboard input.
+                    ClientIdentity self = me;
+                    Thread commands = new Thread(
+                            () -> readCommands(link, self, trustedRelayKey), "commands");
+                    commands.setDaemon(true);
+                    commands.start();
+
+                    System.out.println("[*] Ready; type /help for commands");
+                    link.awaitClose();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                 }
             }
         } finally {
@@ -335,21 +347,133 @@ public class ClientMain {
     }
 
     /**
-     * Discovers the contact, verifies their credential and sends one
-     * encrypted, signed message.
+     * Reads and runs commands until /quit or the end of input (D12).
+     *
+     * A failed command prints one line and the loop continues. If input
+     * ends (Ctrl+Z, or the end of piped input), the client keeps receiving
+     * messages until the connection ends or Ctrl+C.
      */
-    private static void sendMessage(DataInputStream in, DataOutputStream out,
-                                    ClientInbox inbox, ClientIdentity me,
-                                    String contact, String messageText,
-                                    PublicKey trustedRelayKey)
-            throws IOException, GeneralSecurityException {
-        // Ask for the contact's registered credential.
-        FrameCodec.write(out, new Frame(
-                MessageType.DISCOVER_REQUEST, DiscoveryCodec.encodeRequest(contact)));
-        out.flush();
+    private static void readCommands(RelayLink link, ClientIdentity me,
+                                     PublicKey trustedRelayKey) {
+        // Verified encryption keys of contacts, kept for this run only (D12).
+        Map<String, PublicKey> contacts = new HashMap<>();
 
-        // Process incoming deliveries if they arrive before the discovery response.
-        Frame discoveryResult = inbox.readResponse(in);
+        BufferedReader input = new BufferedReader(
+                new InputStreamReader(System.in, inputCharset()));
+
+        try {
+            String line;
+            while ((line = input.readLine()) != null) {
+                line = line.strip();
+
+                if (line.isEmpty()) {
+                    continue;
+                }
+
+                if (line.equals("/quit")) {
+                    link.close();
+                    return;
+                }
+
+                if (line.startsWith("/msg ")) {
+                    // Split into "/msg", the contact and the rest of the line.
+                    String[] parts = line.split("\\s+", 3);
+
+                    if (parts.length == 3) {
+                        try {
+                            sendMessage(link, contacts, me, parts[1], parts[2],
+                                    trustedRelayKey);
+                        } catch (IOException | GeneralSecurityException e) {
+                            // Report the failed command and keep the chat running.
+                            System.err.println("[!] " + e.getMessage());
+                        }
+                        continue;
+                    }
+                }
+
+                // /help, an incomplete /msg, or anything else.
+                System.out.println(HELP);
+            }
+        } catch (IOException e) {
+            System.err.println("[!] Could not read input: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Returns the console's encoding, so typed accented characters are
+     * read correctly (Windows consoles do not use UTF-8 by default).
+     */
+    private static Charset inputCharset() {
+        String name = System.getProperty("stdin.encoding");
+        return name == null
+                ? Charset.defaultCharset()
+                : Charset.forName(name, Charset.defaultCharset());
+    }
+
+    /**
+     * Encrypts, signs and sends one message, discovering the contact first
+     * if this run has not verified their credential yet.
+     */
+    private static void sendMessage(RelayLink link, Map<String, PublicKey> contacts,
+                                    ClientIdentity me, String contact,
+                                    String messageText, PublicKey trustedRelayKey)
+            throws IOException, GeneralSecurityException {
+        byte[] plaintext = messageText.getBytes(StandardCharsets.UTF_8);
+
+        // Refuse locally instead of after a discovery round trip.
+        if (plaintext.length > MessageCodec.MAX_PLAINTEXT_BYTES) {
+            throw new IOException("Message too long (maximum "
+                    + MessageCodec.MAX_PLAINTEXT_BYTES + " bytes)");
+        }
+
+        PublicKey contactKey = contacts.get(contact);
+
+        if (contactKey == null) {
+            contactKey = discover(link, contact, trustedRelayKey);
+            contacts.put(contact, contactKey);
+        }
+
+        // Encrypt for the recipient and sign with this client's signing key.
+        byte[] messagePayload = MessageCodec.protect(
+                me.identity(),
+                contact,
+                plaintext,
+                me.credential(),
+                me.signingKeys().getPrivate(),
+                contactKey
+        );
+
+        MessageCodec.Header messageHeader = MessageCodec.readHeader(messagePayload);
+
+        // The relay confirms each forwarded message or reports why it could not.
+        Frame sendResult = link.request(
+                new Frame(MessageType.SEND_MESSAGE, messagePayload));
+
+        if (sendResult.type() == MessageType.ERROR) {
+            throw new IOException("Message not sent: "
+                    + new String(sendResult.payload(), StandardCharsets.UTF_8));
+        }
+
+        if (sendResult.type() != MessageType.SEND_ACCEPTED
+                || sendResult.payload().length != 0) {
+            throw new IOException("Expected a send confirmation");
+        }
+
+        System.out.println("[*] Sent message " + messageHeader.messageId()
+                + " to " + contact + " (" + messagePayload.length + " bytes)");
+    }
+
+    /**
+     * Asks the relay for a contact's credential and verifies it.
+     *
+     * @return the contact's verified encryption public key
+     */
+    private static PublicKey discover(RelayLink link, String contact,
+                                      PublicKey trustedRelayKey)
+            throws IOException, GeneralSecurityException {
+        // Encoding also rejects names that break the identity rules.
+        Frame discoveryResult = link.request(new Frame(
+                MessageType.DISCOVER_REQUEST, DiscoveryCodec.encodeRequest(contact)));
 
         if (discoveryResult.type() == MessageType.ERROR) {
             throw new IOException("Discovery failed: "
@@ -369,44 +493,10 @@ public class ClientMain {
             throw new IOException("Discovery returned a different identity");
         }
 
-        System.out.println("[*] Discovered and verified "
-                + contactCredential.registration().identity());
-        System.out.println("[*] Contact credential issued at "
-                + contactCredential.issuedAt());
+        System.out.println("[*] Discovered and verified " + contact
+                + " (credential issued at " + contactCredential.issuedAt() + ")");
 
-        // Encrypt for the recipient and sign with this client's signing key.
-        byte[] messagePayload = MessageCodec.protect(
-                me.identity(),
-                contact,
-                messageText.getBytes(StandardCharsets.UTF_8),
-                me.credential(),
-                me.signingKeys().getPrivate(),
-                contactCredential.registration().encryptionPublicKey()
-        );
-
-        MessageCodec.Header messageHeader = MessageCodec.readHeader(messagePayload);
-        System.out.println("[*] Prepared protected message "
-                + messageHeader.messageId() + " for " + contact
-                + " (" + messagePayload.length + " bytes)");
-
-        // Submit the protected envelope to the relay for forwarding.
-        FrameCodec.write(out, new Frame(MessageType.SEND_MESSAGE, messagePayload));
-        out.flush();
-
-        // The relay confirms each forwarded message or reports why it could not.
-        Frame sendResult = inbox.readResponse(in);
-
-        if (sendResult.type() == MessageType.ERROR) {
-            throw new IOException("Message not sent: "
-                    + new String(sendResult.payload(), StandardCharsets.UTF_8));
-        }
-
-        if (sendResult.type() != MessageType.SEND_ACCEPTED
-                || sendResult.payload().length != 0) {
-            throw new IOException("Expected a send confirmation");
-        }
-
-        System.out.println("[*] Relay forwarded message " + messageHeader.messageId());
+        return contactCredential.registration().encryptionPublicKey();
     }
 
     /**
