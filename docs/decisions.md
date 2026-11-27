@@ -136,9 +136,27 @@ The architecture document condenses these; this file keeps the alternatives and 
   - A Swing window is the upgrade path for the display.
   - The offline-queue piece can give `SEND_ACCEPTED` a delivered/stored status.
 
+## D13 — Client start-up and prompt
+
+- **Date:** 2026-11-27
+- **Decision:**
+  - **Identity required:** `ClientMain <identity>` (relay on `localhost:5000`) or `ClientMain <host> <port> <identity>`. There is no default identity; anything else prints the usage line and exits with code 1.
+  - **Cancelled password:** if the password prompt is interrupted (Ctrl+C) or input ends, the client prints `Cancelled` and exits; an empty password still gives `A password is required`.
+  - **Prompt:** in a real terminal, the client shows `> ` while it waits for a command. Incoming text that arrives while the prompt waits starts with a carriage return, so it replaces the prompt line, and the prompt is shown again below it. Without a terminal (piped input, IntelliJ) no prompt is printed. All chat output goes through one class (`ChatOutput`).
+- **Alternatives:** Ask for the identity with a prompt. A prompt that is always printed. No prompt (D12).
+- **Why:**
+  - **Identity:** the default `alice` was left over from the Phase 1 demo, and starting as the wrong identity by mistake is easy. A prompt would only work in a terminal; piped input and IntelliJ would still need the error, so there would be two paths for little gain.
+  - **Cancelled password:** `Console.readPassword` returns `null` when interrupted and an empty array for Enter; reporting both as a missing password was misleading.
+  - **Prompt:** it shows when input is expected. It only depends on knowing whether the prompt is on screen, which the client does know, unlike the half-typed text (D12).
+- **Consequences:**
+  - A message that arrives while a line is half-typed covers the typed text on screen; the text is still sent in full on Enter. To be improved with the chat-like interface (open question).
+  - Wrong arguments, including a bad port, now give a one-line error instead of a stack trace.
+
 ---
 
 ## Open questions
 
 - **Group sends and the admin:** section 4.4 requires the admin to confirm the member-list version before every send, which blocks the group while the admin is offline. To be reconsidered before implementing module B.
 - **Replay protection across restarts:** seen message IDs are kept only in memory; to be persisted in the client directory (piece 8).
+- **A more chat-like interface:** typed text can still be covered by an incoming message (D13). Options from D12: terminal control codes, raw keyboard input with line redrawing, or a Swing window (the only clean fix within JDK-only). Keep it simple; after Entrega 2.
+- **End of input:** when input ends, the client keeps receiving until Ctrl+C (D12); to be revisited.

@@ -186,8 +186,13 @@ credential verified the first time.
 Client arguments:
 
 ```text
-ClientMain [host] [port] [identity]
+ClientMain [<host> <port>] <identity>
 ```
+
+The identity is required. With only an identity, the client connects to
+`localhost:5000`.
+
+In a terminal, the client shows `> ` when it is ready for a command.
 
 Commands:
 
@@ -346,8 +351,9 @@ two-client demo on Linux with JDK 25 and Maven are pending verification.
 
 - The relay directory is in memory and is cleared when the relay restarts;
   stored client identities must then be deleted.
-- An incoming message is printed in the middle of any half-typed line. The
-  typed text is not lost: pressing Enter still sends all of it.
+- An incoming message that arrives while a line is half-typed covers the
+  typed text on screen. The text is not lost: pressing Enter still sends all
+  of it.
 - Contacts' verified credentials are kept for the current run only.
 - Offline message storage and retrieval are not implemented.
 - Accepted message IDs are remembered only for the client process lifetime.
