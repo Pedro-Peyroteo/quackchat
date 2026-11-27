@@ -48,19 +48,18 @@ public class ClientMain {
      * (/msg, /help, /quit) and displays verified incoming messages until
      * /quit, Ctrl+C, or the relay ends the connection.
      *
-     * A wrong password, a modified identity file, a rejected login or a
-     * network failure during start-up ends the client with a one-line error
-     * and exit code 1.
+     * Wrong arguments, a cancelled or wrong password, a modified identity
+     * file, a rejected login or a network failure during start-up ends the
+     * client with a one-line error and exit code 1.
      *
-     * @param args {@code [host] [port] [identity]};
-     *             defaults are localhost, 5000 and "alice"
-     * @throws IllegalArgumentException if too many arguments are supplied
-     *                                  or the port is invalid
+     * @param args {@code <identity>} for a relay on localhost:5000, or
+     *             {@code <host> <port> <identity>}
      */
     public static void main(String[] args) {
         try {
             run(args);
-        } catch (IOException | GeneralSecurityException | IllegalStateException e) {
+        } catch (IOException | GeneralSecurityException
+                 | IllegalStateException | IllegalArgumentException e) {
             // Show expected failures (wrong password, rejected login, ...)
             // as one line instead of a stack trace.
             System.err.println("[!] " + e.getMessage());
@@ -72,17 +71,18 @@ public class ClientMain {
      * Runs the client; see {@link #main(String[])}.
      */
     private static void run(String[] args) throws IOException, GeneralSecurityException {
-        // Accept an optional host, port and identity; messages are typed as commands.
-        if (args.length > 3) {
+        // The identity is required; there is no default identity (D13).
+        // Host and port are either both given or both left at their defaults.
+        if (args.length != 1 && args.length != 3) {
             throw new IllegalArgumentException(
-                    "Usage: ClientMain [host] [port] [identity]");
+                    "Usage: ClientMain [<host> <port>] <identity>");
         }
 
-        String host = args.length >= 1
+        String host = args.length == 3
                 ? args[0] : ProtocolConfig.DEFAULT_RELAY_HOST;
-        int port = args.length >= 2
+        int port = args.length == 3
                 ? parsePort(args[1]) : ProtocolConfig.DEFAULT_RELAY_PORT;
-        String identity = args.length >= 3 ? args[2] : "alice";
+        String identity = args[args.length - 1];
 
         // Validate the name before asking for a password or connecting.
         Path identityFile = IdentityStore.pathFor(identity);
@@ -130,23 +130,31 @@ public class ClientMain {
                     // Keep the authenticated connection open while waiting for messages.
                     conn.setSoTimeout(0);
 
+                    // Shows the "> " prompt only in a real terminal (D13).
+                    ChatOutput output = new ChatOutput(hasTerminal());
+
                     ClientInbox inbox = new ClientInbox(
-                            identity, me.encryptionKeys().getPrivate(), trustedRelayKey);
+                            identity, me.encryptionKeys().getPrivate(), trustedRelayKey,
+                            output);
 
                     // From here on, only the link's reader thread reads the connection.
-                    RelayLink link = new RelayLink(conn, in, out, inbox);
+                    RelayLink link = new RelayLink(conn, in, out, inbox, output);
                     link.start();
+
+                    // Printed before the command thread starts, so the
+                    // first prompt appears below it.
+                    System.out.println("[*] Ready; type /help for commands");
 
                     // Commands run on a daemon thread: when the connection
                     // ends, the main thread returns and the client exits even
                     // if that thread is still waiting for keyboard input.
                     ClientIdentity self = me;
                     Thread commands = new Thread(
-                            () -> readCommands(link, self, trustedRelayKey), "commands");
+                            () -> readCommands(link, output, self, trustedRelayKey),
+                            "commands");
                     commands.setDaemon(true);
                     commands.start();
 
-                    System.out.println("[*] Ready; type /help for commands");
                     link.awaitClose();
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
@@ -185,10 +193,8 @@ public class ClientMain {
      * @return the password; the caller must wipe it
      */
     private static char[] readPassword(String identity, boolean confirm) {
-        Console console = System.console();
-
         // IntelliJ and redirected runs have no real terminal to read from.
-        if (console == null || !console.isTerminal()) {
+        if (!hasTerminal()) {
             String configured = System.getenv(PASSWORD_VARIABLE);
             if (configured == null || configured.isEmpty()) {
                 throw new IllegalStateException(
@@ -197,21 +203,32 @@ public class ClientMain {
             return configured.toCharArray();
         }
 
+        Console console = System.console();
         String prompt = confirm
                 ? "New password for " + identity + ": "
                 : "Password for " + identity + ": ";
         char[] password = console.readPassword(prompt);
 
-        if (password == null || password.length == 0) {
+        // null means the prompt was interrupted (Ctrl+C) or input ended
+        // (Ctrl+Z); an empty password means Enter was pressed (D13).
+        if (password == null) {
+            throw new IllegalStateException("Cancelled");
+        }
+
+        if (password.length == 0) {
             throw new IllegalStateException("A password is required");
         }
 
         if (confirm) {
             char[] repeated = console.readPassword("Repeat the password: ");
-            boolean same = Arrays.equals(password, repeated);
-            if (repeated != null) {
-                Arrays.fill(repeated, '\0');
+
+            if (repeated == null) {
+                Arrays.fill(password, '\0');
+                throw new IllegalStateException("Cancelled");
             }
+
+            boolean same = Arrays.equals(password, repeated);
+            Arrays.fill(repeated, '\0');
 
             if (!same) {
                 Arrays.fill(password, '\0');
@@ -220,6 +237,15 @@ public class ClientMain {
         }
 
         return password;
+    }
+
+    /**
+     * Tells a real terminal apart from IntelliJ and redirected input or
+     * output, where {@code System.console()} may still exist (JDK 22+).
+     */
+    private static boolean hasTerminal() {
+        Console console = System.console();
+        return console != null && console.isTerminal();
     }
 
     /**
@@ -353,8 +379,8 @@ public class ClientMain {
      * ends (Ctrl+Z, or the end of piped input), the client keeps receiving
      * messages until the connection ends or Ctrl+C.
      */
-    private static void readCommands(RelayLink link, ClientIdentity me,
-                                     PublicKey trustedRelayKey) {
+    private static void readCommands(RelayLink link, ChatOutput output,
+                                     ClientIdentity me, PublicKey trustedRelayKey) {
         // Verified encryption keys of contacts, kept for this run only (D12).
         Map<String, PublicKey> contacts = new HashMap<>();
 
@@ -362,8 +388,18 @@ public class ClientMain {
                 new InputStreamReader(System.in, inputCharset()));
 
         try {
-            String line;
-            while ((line = input.readLine()) != null) {
+            while (true) {
+                // Show where to type (D13).
+                output.prompt();
+
+                String line = input.readLine();
+                output.promptTaken();
+
+                if (line == null) {
+                    // Input ended: keep receiving until the connection ends.
+                    return;
+                }
+
                 line = line.strip();
 
                 if (line.isEmpty()) {

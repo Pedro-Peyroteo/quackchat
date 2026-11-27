@@ -19,17 +19,19 @@ public class ClientInbox {
     private final String identity;
     private final PrivateKey encryptionKey;
     private final PublicKey trustedRelayKey;
+    private final ChatOutput output;
 
     // Remember accepted messages for the lifetime of this client process.
     private final Set<MessageId> received = new HashSet<>();
 
     private record MessageId(String sender, UUID value) {}
 
-    public ClientInbox(String identity, PrivateKey encryptionKey,
-                       PublicKey trustedRelayKey) {
+    ClientInbox(String identity, PrivateKey encryptionKey,
+                PublicKey trustedRelayKey, ChatOutput output) {
         this.identity = identity;
         this.encryptionKey = encryptionKey;
         this.trustedRelayKey = trustedRelayKey;
+        this.output = output;
     }
 
     /**
@@ -50,9 +52,9 @@ public class ClientInbox {
                 throw new IOException("Duplicate message");
             }
 
-            // One println call, so output from the other thread cannot land
+            // One call, so output from the other thread cannot land
             // between the two lines (D12).
-            System.out.println("[*] Verified message "
+            output.incoming("[*] Verified message "
                     + message.header().messageId()
                     + " from " + message.header().sender()
                     + System.lineSeparator()
@@ -60,7 +62,7 @@ public class ClientInbox {
                     + new String(message.plaintext(), StandardCharsets.UTF_8));
         } catch (IOException | GeneralSecurityException e) {
             // Reject this message without displaying its content.
-            System.err.println("[!] Rejected message: " + e.getMessage());
+            output.incomingError("[!] Rejected message: " + e.getMessage());
         }
     }
 }

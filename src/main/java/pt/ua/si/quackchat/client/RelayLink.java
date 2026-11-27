@@ -36,6 +36,7 @@ final class RelayLink {
     private final DataInputStream in;
     private final DataOutputStream out;
     private final ClientInbox inbox;
+    private final ChatOutput output;
 
     private final BlockingQueue<Frame> replies = new LinkedBlockingQueue<>();
     private final Thread reader = new Thread(this::readFrames, "relay-reader");
@@ -50,12 +51,15 @@ final class RelayLink {
      * @param in the connection's only input stream; read only by this object from now on
      * @param out the connection's output stream
      * @param inbox verifies and displays deliveries
+     * @param output prints relay errors and the disconnect line
      */
-    RelayLink(Socket socket, DataInputStream in, DataOutputStream out, ClientInbox inbox) {
+    RelayLink(Socket socket, DataInputStream in, DataOutputStream out,
+              ClientInbox inbox, ChatOutput output) {
         this.socket = socket;
         this.in = in;
         this.out = out;
         this.inbox = inbox;
+        this.output = output;
     }
 
     /**
@@ -149,21 +153,21 @@ final class RelayLink {
                     replies.add(frame);
                 } else if (frame.type() == MessageType.ERROR) {
                     // No request is waiting, e.g. "Session replaced by a new login".
-                    System.err.println("[!] Relay error: "
+                    output.incomingError("[!] Relay error: "
                             + new String(frame.payload(), StandardCharsets.UTF_8));
                 } else {
-                    System.err.println("[!] Ignored unexpected " + frame.type()
+                    output.incomingError("[!] Ignored unexpected " + frame.type()
                             + " from the relay");
                 }
             }
         } catch (EOFException e) {
             if (!closedByUs) {
-                System.out.println("[!] Relay closed the connection");
+                output.last("[!] Relay closed the connection");
             }
         } catch (IOException e) {
             // Closing the socket ourselves also ends up here.
             if (!closedByUs) {
-                System.out.println("[!] Relay connection ended: " + e.getMessage());
+                output.last("[!] Relay connection ended: " + e.getMessage());
             }
         } finally {
             closed = true;
