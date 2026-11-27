@@ -108,6 +108,34 @@ The architecture document condenses these; this file keeps the alternatives and 
 - **Why:** The file holds the only copy of the private keys; losing it locks the identity out for good (D6). The temporary file means a crash cannot leave a half-written file. The character check stops an identity such as `../keys` from writing outside `clients/` (path traversal).
 - **Consequences:** Threat-table rows: path traversal through the identity name (mitigated), stolen identity file (offline password guessing, slowed by PBKDF2, D10). Changing the password would need a separate, explicit operation; not planned.
 
+## D12 — Interactive client
+
+- **Date:** 2026-11-27
+- **Decision:**
+  - **Start-up:** `ClientMain [host] [port] [identity]`. The client registers or logs in, then reads typed commands. The `[contact] [message]` arguments are removed.
+  - **Commands:** `/msg <contact> <text>`, `/help` and `/quit`. Anything else prints the help text. Later pieces add their own commands.
+  - **One reply per request:** the relay answers a forwarded message with a new `SEND_ACCEPTED` frame (16, empty payload); failures still return `ERROR`. Every request now gets exactly one reply.
+  - **Threads:** a reader thread is the only code that reads the connection after login. It verifies and displays deliveries, passes replies to the command waiting for one, and prints an `ERROR` that arrives when no command is waiting (such as "Session replaced by a new login"). Commands are sent one at a time and wait up to 10 seconds for their reply.
+  - **Contacts:** a contact is discovered the first time it is messaged; its verified encryption key is kept in memory until the client exits.
+  - **Display:** each incoming message is printed as one block, with no input prompt.
+- **Alternatives:**
+  - Keep `[contact] [message]` for one message at start-up.
+  - Keep successful sends silent and print errors as they arrive.
+  - A single thread for keyboard and connection, or NIO selectors.
+  - Save contacts' keys to disk and pin them (trust on first use).
+  - For the display: hold messages until Enter; terminal control codes; raw keyboard input with line redrawing; a Swing window.
+- **Why:**
+  - **Start-up:** one way to send a message. Message text no longer has to survive shell quoting, and scripts can pipe commands into the client.
+  - **One reply per request:** with silent successes, a late "Recipient is offline" for one message could be taken as the answer to the next command's discovery.
+  - **Threads:** Java cannot wait on the keyboard and a socket in one thread without extra machinery, and selectors are more than this needs.
+  - **Contacts:** credentials do not expire and cannot be revoked yet, so a credential verified once stays valid for the run.
+  - **Display:** plain Java only receives a typed line once Enter is pressed, so it cannot redraw a half-typed line; raw input and terminal control codes need platform-specific code, and a GUI is a separate layer of work. Typed text is never lost, only shown split.
+- **Consequences:**
+  - An `ERROR` that arrives while a command waits (a replaced session) is reported as that command's failure; the connection then ends anyway.
+  - When input ends (Ctrl+Z, or the end of piped commands), the client keeps receiving until Ctrl+C; to be revisited.
+  - A Swing window is the upgrade path for the display.
+  - The offline-queue piece can give `SEND_ACCEPTED` a delivered/stored status.
+
 ---
 
 ## Open questions

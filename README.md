@@ -1,7 +1,7 @@
 # QuackChat
 
 Java TCP messaging prototype implementing registration, login with a stored
-identity, discovery and protected delivery of a message between two online
+identity, discovery and interactive, protected messaging between online
 clients. Phase 2 work in progress.
 
 ---
@@ -150,40 +150,72 @@ java -cp target/classes pt.ua.si.quackchat.client.ClientMain localhost 5000 bob
 Wait for:
 
 ```text
-[*] Waiting for messages; press Ctrl+C to stop
+[*] Ready; type /help for commands
 ```
 
-In a third terminal, register Alice, discover Bob and send a message:
+In a third terminal, register Alice the same way:
 
 ```sh
-java -cp target/classes pt.ua.si.quackchat.client.ClientMain localhost 5000 alice bob 'This is our Phase 1 demo!'
+java -cp target/classes pt.ua.si.quackchat.client.ClientMain localhost 5000 alice
+```
+
+Then type a message to Bob in Alice's terminal:
+
+```text
+/msg bob This is our Phase 2 demo!
+```
+
+Alice discovers and verifies Bob's credential, then sends the message:
+
+```text
+[*] Discovered and verified bob (credential issued at <time>)
+[*] Sent message <message UUID> to bob (<size> bytes)
 ```
 
 Bob should print:
 
 ```text
 [*] Verified message <message UUID> from alice
-alice: This is our Phase 1 demo!
+alice: This is our Phase 2 demo!
 ```
 
-The same UUID appears in Alice's preparation log and the relay's forwarding log.
+The same UUID appears in the relay's forwarding log. Bob can reply with
+`/msg alice ...`, and later messages to the same contact reuse the
+credential verified the first time.
 
 Client arguments:
 
 ```text
-ClientMain [host] [port] [identity] [contact] [message]
+ClientMain [host] [port] [identity]
 ```
 
-Without a contact, the client registers or logs in, then listens.
-With a contact, it discovers that identity, sends one message and then listens.
-Without explicit message text, it sends `Hello, <contact>!`.
+Commands:
 
-Use Ctrl+C to stop clients.
+```text
+/msg <contact> <text>  send an encrypted, signed message
+/help                  show the commands
+/quit                  disconnect and exit
+```
+
+A failed command, such as a message to an offline or unknown contact, prints
+one error line and the client keeps running. Ctrl+C also stops a client.
+
+Commands can also be piped in, for example from a script:
+
+**Windows (PowerShell)**
+
+```powershell
+"/msg bob Hello from a script" | java -cp target/classes pt.ua.si.quackchat.client.ClientMain localhost 5000 alice
+```
+
+Piped input is not a terminal, so set the password in
+`QUACKCHAT_CLIENT_PASSWORD` first. After the piped commands, the client keeps
+receiving messages until Ctrl+C.
 
 ### Reconnect with a stored identity
 
-Stop Alice with Ctrl+C and run the same command again. Alice now loads
-`clients/alice/identity.bin`, logs in and sends another message:
+Stop Alice with `/quit` and run the same command again. Alice now loads
+`clients/alice/identity.bin` and logs in instead of registering:
 
 ```text
 [*] Loaded identity file clients/alice/identity.bin
@@ -269,6 +301,11 @@ Phase 2 additions, observed in local runs:
   client is told why, and new messages reach the second.
 - A wrong password fails locally, before connecting.
 - After a relay restart, login fails with `Unknown identity`.
+- Interactive messaging: several `/msg` commands in one run, with a contact
+  discovered only once; an offline recipient, an unknown contact, an invalid
+  name and an over-long message each fail with one line, and the next
+  command still works; `/quit` disconnects cleanly; accented text arrives
+  intact.
 
 Runnable checks, after building them:
 
@@ -309,7 +346,9 @@ two-client demo on Linux with JDK 25 and Maven are pending verification.
 
 - The relay directory is in memory and is cleared when the relay restarts;
   stored client identities must then be deleted.
-- One outgoing message is supplied at startup; interactive messaging is pending.
+- An incoming message is printed in the middle of any half-typed line. The
+  typed text is not lost: pressing Enter still sends all of it.
+- Contacts' verified credentials are kept for the current run only.
 - Offline message storage and retrieval are not implemented.
 - Accepted message IDs are remembered only for the client process lifetime.
 - Credentials include issuance time; expiry and revocation are not implemented.
