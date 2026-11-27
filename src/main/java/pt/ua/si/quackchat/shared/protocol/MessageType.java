@@ -45,7 +45,10 @@ public enum MessageType {
     LOGIN_PROOF(14),
 
     // Confirm the login; empty payload.
-    LOGIN_SUCCESS(15);
+    LOGIN_SUCCESS(15),
+
+    // Confirm that a message was forwarded to its recipient; empty payload.
+    SEND_ACCEPTED(16);
 
     // Store the code that belongs to this enum constant.
     // final prevents reassignment after construction.

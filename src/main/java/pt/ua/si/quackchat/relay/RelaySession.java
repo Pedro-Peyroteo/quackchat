@@ -335,6 +335,10 @@ public final class RelaySession {
             // Forward the original payload without decrypting or re-encoding it.
             recipient.send(new Frame(MessageType.DELIVER_MESSAGE, request.payload()));
 
+            // Every request gets exactly one reply, so the sender can tell
+            // which request a later error belongs to (D12).
+            clientConnection.send(new Frame(MessageType.SEND_ACCEPTED, new byte[0]));
+
             System.out.println("[*] Forwarded message "
                     + header.messageId() + " from " + header.sender()
                     + " to " + header.recipient());

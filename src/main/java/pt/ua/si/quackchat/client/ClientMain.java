@@ -393,7 +393,20 @@ public class ClientMain {
         FrameCodec.write(out, new Frame(MessageType.SEND_MESSAGE, messagePayload));
         out.flush();
 
-        System.out.println("[*] Sent protected message to relay");
+        // The relay confirms each forwarded message or reports why it could not.
+        Frame sendResult = inbox.readResponse(in);
+
+        if (sendResult.type() == MessageType.ERROR) {
+            throw new IOException("Message not sent: "
+                    + new String(sendResult.payload(), StandardCharsets.UTF_8));
+        }
+
+        if (sendResult.type() != MessageType.SEND_ACCEPTED
+                || sendResult.payload().length != 0) {
+            throw new IOException("Expected a send confirmation");
+        }
+
+        System.out.println("[*] Relay forwarded message " + messageHeader.messageId());
     }
 
     /**
