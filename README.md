@@ -136,7 +136,10 @@ use the project root as its working directory.
 
 Each client keeps its identity in `clients/<identity>/identity.bin`: the
 relay-signed credential and both private keys, encrypted with a key derived
-from the identity's password. The `clients/` directory is excluded from Git.
+from the identity's password. Next to it, `seen.bin` lists the messages the
+client has already accepted (as fingerprints, encrypted with a key from the
+same password), so an old message delivered again after a restart is
+rejected as a replay. The `clients/` directory is excluded from Git.
 
 - First run for an identity: the client registers, then asks for a new
   password twice and saves the file.
@@ -163,7 +166,8 @@ $env:QUACKCHAT_CLIENT_PASSWORD = [System.Net.NetworkCredential]::new("", $client
 ```
 
 A lost password or identity file cannot be recovered; the identity can no
-longer be used.
+longer be used. If `seen.bin` has been modified, the client refuses to start;
+if it is missing, the client starts a new, empty one and says so.
 
 ---
 
@@ -429,6 +433,7 @@ java -cp target/classes:target/test-classes pt.ua.si.quackchat.shared.crypto.Pas
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.client.IdentityStoreCheck
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.relay.RelayStoreCheck
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.relay.MessageQueueCheck
+java -cp target/classes:target/test-classes pt.ua.si.quackchat.client.SeenMessagesCheck
 ```
 
 **Windows (PowerShell)**
@@ -441,11 +446,21 @@ java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.shared.crypto.P
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.client.IdentityStoreCheck
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.relay.RelayStoreCheck
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.relay.MessageQueueCheck
+java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.client.SeenMessagesCheck
 ```
+
+`SeenMessagesCheck` fills the list to its 10,000-message limit, so it takes
+about 20 seconds.
+
+- Replay across restarts: with the relay stopped, its store was replaced by
+  an older copy still holding a message Bob had already received and
+  acknowledged. After restarting, the relay delivered it again; Bob's client
+  rejected it as a duplicate and acknowledged it. An edited `seen.bin` stops
+  the client before it connects; a deleted one is replaced by an empty list.
 
 Not yet exercised:
 
-- Modified-message and replay rejection.
+- Modified-message rejection end to end.
 - Expired-challenge rejection.
 
 On Ubuntu under WSL, we verified the Bash steps for creating the key directory,
@@ -457,16 +472,19 @@ two-client demo on Linux with JDK 25 and Maven are pending verification.
 ## Current limitations
 
 - Replacing the whole relay store with an older, valid copy (rollback) is
-  not detected; detecting it needs a counter kept outside the relay's disk.
+  not detected by the relay; detecting it needs a counter kept outside the
+  relay's disk. Messages that were already delivered come back, but clients
+  reject them as replays.
 - A crash between writing a record and writing the index leaves an extra
   record file; the next start reports it and the operator must remove it.
 - An incoming message that arrives while a line is half-typed covers the
   typed text on screen. The text is not lost: pressing Enter still sends all
   of it.
 - Contacts' verified credentials are kept for the current run only.
-- Accepted message IDs are remembered only for the client process lifetime,
-  so a message received but not acknowledged before the client stopped is
-  shown again at the next login.
+- Clients remember the newest 10,000 accepted messages; an older one
+  delivered again would be accepted. Deleting `seen.bin` also resets the list.
+- A message shown just before the client stopped, but not yet saved in
+  `seen.bin`, can be shown once more at the next login.
 - Stored messages do not expire; each recipient can have at most 100.
 - Anyone can register, so many identities could fill many queues.
 - Credentials include issuance time; expiry and revocation are not implemented.

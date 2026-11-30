@@ -210,14 +210,41 @@ The architecture document condenses these; this file keeps the alternatives and 
   - The client's reader thread sends acknowledgements and cannot wait for a reply that only it can read; with no reply at all, nothing can be mistaken for the answer to a command.
   - The limits stop a client from filling the relay's disk with messages for made-up or single recipients. Expiry was dropped: the statement asks that messages reach recipients who were offline, and expiry would silently break that.
 - **Consequences:**
-  - A message received but not acknowledged before the client stopped is delivered and shown again at the next login, until seen message IDs are persisted (open question below).
+  - A message received but not acknowledged before the client stopped is delivered again at the next login; the client recognises it as already seen (D16).
   - Threat A13 (fetching someone else's stored messages) is mitigated by releasing stored messages only to the identity proved on the connection; acknowledgements are bound to the identity and checked against its registered key.
   - The relay still learns who has stored messages, how many and when they are collected (metadata). Open registration means many identities could fill many queues; rate limiting is out of scope.
   - Phase 1 section 4.3 of the architecture document is updated to describe this flow.
 
+## D16 — Replay protection across restarts
+
+- **Date:** 2026-11-30
+- **Decision:**
+  - **File:** `clients/<identity>/seen.bin`, next to the identity file. A 37-byte cleartext header (magic `QCSN`, version, iterations, salt, nonce), authenticated as GCM associated data, then the AES-256-GCM encryption of a count and the fingerprints, oldest first.
+  - **Key:** PBKDF2 over the identity's password with the D10 parameters and the file's own salt. Derived once at start-up and kept in memory; each save uses a fresh nonce and replaces the file in one atomic move.
+  - **Fingerprint:** the first 16 bytes of SHA-256 over `F("QuackChat:seen-message:v1") || F(sender) || message ID`. Only accepted messages are recorded, after all their checks pass.
+  - **Bound:** the newest 10,000 fingerprints; the oldest are dropped. At most 160,057 bytes.
+  - **Order when a message arrives:** verify; reject it if already seen; display it; save it as seen; then acknowledge it (D15). If saving fails, the client prints a warning and carries on; the message is still remembered for this run.
+  - **Start-up:** a missing file starts an empty list and prints one line; a file that fails authentication stops the client before it connects.
+- **Alternatives:**
+  - A plain or MAC-only file.
+  - Storing (sender, message ID) pairs instead of fingerprints (up to about 400 KB).
+  - Append-only writes, compacted at start-up.
+  - A per-sender counter inside each envelope, or a timestamp with an acceptance window.
+  - Saving before displaying.
+- **Why:**
+  - The relay, or someone who rolls back the relay store, can deliver an old envelope again; before this, a restarted client would show it again.
+  - Encrypting the file hides who messaged the user and how often, and its GCM tag stops edits; fingerprints mean no names are stored at all.
+  - Fingerprints are fixed-size: 16 bytes per message instead of up to about 84. A clash between two different messages has probability about 2^-64. Rewriting the full 160 KB file took 2.3 ms in `SeenMessagesCheck`, so append-only writes were not worth the extra code.
+  - A per-sender counter would allow a bound of one value per contact, but needs a new envelope format and a saved counter on the sender's side, and it would reject a message redelivered out of order after a crash (D15). A timestamp window would bring back expiry. Both are future work.
+  - Displaying before saving means a crash can show a message twice but never lose one. Saving first, then crashing before displaying, would mark a message as seen that the user never saw; the next delivery would be rejected and the message lost.
+- **Consequences:**
+  - A message older than the newest 10,000 accepted could be replayed and accepted again.
+  - Someone with access to the client's disk can delete `seen.bin` to reset the list; detecting that needs a counter stored elsewhere (the same rollback limit as the relay store, D14).
+  - A message shown just before a crash, but not yet saved, can be shown once more.
+  - A relay-store rollback (D14) no longer shows users old messages: the relay delivers them again, and clients reject them as replays.
+
 ## Open questions
 
 - **Group sends and the admin:** section 4.4 requires the admin to confirm the member-list version before every send, which blocks the group while the admin is offline. To be reconsidered before implementing module B.
-- **Replay protection across restarts:** seen message IDs are kept only in memory; to be persisted next to the client's identity file. Also stops the duplicate display after an unacknowledged delivery (D15).
 - **A more chat-like interface:** typed text can still be covered by an incoming message (D13). Options from D12: terminal control codes, raw keyboard input with line redrawing, or a Swing window (the only clean fix within JDK-only). Keep it simple; after Entrega 2.
 - **End of input:** when input ends, the client keeps receiving until Ctrl+C (D12); to be revisited.
