@@ -71,7 +71,14 @@ For separate machines, provision only the public certificate to clients at
 
 ## Run the relay
 
-In the relay terminal, read the password without displaying it and make it
+The relay needs two passwords:
+
+- the **keystore password**, which unlocks the relay's signing key in
+  `keys/relay.p12`;
+- the **store password**, chosen by the operator, from which the relay
+  derives the key that encrypts its storage in `relay-data/` (module C).
+
+In the relay terminal, read both without displaying them and make them
 available to the Java process.
 
 **Linux (Bash)**
@@ -79,7 +86,9 @@ available to the Java process.
 ```bash
 IFS= read -r -s -p 'Relay keystore password: ' QUACKCHAT_RELAY_KEYSTORE_PASSWORD
 printf '\n'
-export QUACKCHAT_RELAY_KEYSTORE_PASSWORD
+IFS= read -r -s -p 'Relay store password: ' QUACKCHAT_RELAY_STORE_PASSWORD
+printf '\n'
+export QUACKCHAT_RELAY_KEYSTORE_PASSWORD QUACKCHAT_RELAY_STORE_PASSWORD
 ```
 
 **Windows (PowerShell)**
@@ -87,6 +96,18 @@ export QUACKCHAT_RELAY_KEYSTORE_PASSWORD
 ```powershell
 $relayPassword = Read-Host "Relay keystore password" -AsSecureString
 $env:QUACKCHAT_RELAY_KEYSTORE_PASSWORD = [System.Net.NetworkCredential]::new("", $relayPassword).Password
+$storePassword = Read-Host "Relay store password" -AsSecureString
+$env:QUACKCHAT_RELAY_STORE_PASSWORD = [System.Net.NetworkCredential]::new("", $storePassword).Password
+```
+
+The first time only, create the empty store:
+
+```sh
+java -cp target/classes pt.ua.si.quackchat.relay.RelayMain --init-store
+```
+
+```text
+[*] Created an empty relay store at relay-data
 ```
 
 Start the relay.
@@ -95,10 +116,19 @@ Start the relay.
 java -cp target/classes pt.ua.si.quackchat.relay.RelayMain
 ```
 
+```text
+[*] Relay store verified: 0 records, 0 registered identities, update 1
+[*] Relay listening on port 5000
+```
+
 The default port is 5000. An optional first argument overrides it.
 
-When using IntelliJ, set `QUACKCHAT_RELAY_KEYSTORE_PASSWORD` in the RelayMain
-run configuration and use the project root as its working directory.
+The relay refuses to start if `relay-data/` is missing, so a deleted store is
+noticed instead of silently starting empty. `--init-store` never overwrites an
+existing store.
+
+When using IntelliJ, set both variables in the RelayMain run configuration and
+use the project root as its working directory.
 
 ---
 
@@ -237,9 +267,12 @@ newest login wins. The older client prints:
 
 ### After restarting the relay
 
-The relay keeps registrations in memory only, so after a restart a stored
-identity is unknown and its login fails with `Login rejected: Unknown identity`.
-Delete the identity directories before repeating the demo:
+Registrations are kept in the relay store, so after a restart Alice and Bob
+log in with their stored identities as before.
+
+Identity files created with an older relay, before the store existed, are
+unknown to the new store: their login fails with
+`Login rejected: Unknown identity`. Delete them once:
 
 **Linux (Bash)**
 
@@ -252,6 +285,37 @@ rm -rf clients
 ```powershell
 Remove-Item -Recurse -Force clients
 ```
+
+### Detect tampering with the relay store (module C)
+
+Stop the relay, then change a stored record. On Linux this appends one byte;
+on Windows it flips one bit in place:
+
+**Linux (Bash)**
+
+```bash
+f=$(ls relay-data/records/*.bin | head -n 1)
+printf 'x' >> "$f"
+```
+
+**Windows (PowerShell)**
+
+```powershell
+$f = (Get-ChildItem relay-data/records | Select-Object -First 1).FullName
+$b = [IO.File]::ReadAllBytes($f); $b[30] = $b[30] -bxor 1; [IO.File]::WriteAllBytes($f, $b)
+```
+
+Start the relay again. It refuses with one line and exits:
+
+```text
+[!] Relay store rejected: Record 85eccdb5279ea557be98e07cce993da7 was modified or swapped; the relay did not start
+```
+
+Deleting a record, copying in an extra one, swapping two, editing
+`relay-data/index.bin` or using a wrong store password are each refused the
+same way. `RelayStoreCheck` (below) runs every case automatically. Restore the
+store from a copy, or delete `relay-data/` and `clients/` and run
+`--init-store` again.
 
 ---
 
@@ -305,7 +369,11 @@ Phase 2 additions, observed in local runs:
 - A second login for a connected identity replaces the first; the first
   client is told why, and new messages reach the second.
 - A wrong password fails locally, before connecting.
-- After a relay restart, login fails with `Unknown identity`.
+- Relay store: registrations survive a relay restart, including a forced
+  kill right after registering; after a restart, clients log in and
+  messages flow. With the relay stopped, an edited record, a deleted record,
+  a wrong store password, a missing store and a second `--init-store` are
+  each refused with one line and exit code 1.
 - Interactive messaging: several `/msg` commands in one run, with a contact
   discovered only once; an offline recipient, an unknown contact, an invalid
   name and an over-long message each fail with one line, and the next
@@ -324,6 +392,7 @@ mvn test-compile
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.shared.crypto.SignaturesCheck
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.shared.crypto.PasswordEncryptionCheck
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.client.IdentityStoreCheck
+java -cp target/classes:target/test-classes pt.ua.si.quackchat.relay.RelayStoreCheck
 ```
 
 **Windows (PowerShell)**
@@ -334,6 +403,7 @@ On Windows the classpath separator is `;`, and the classpath must be quoted.
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.shared.crypto.SignaturesCheck
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.shared.crypto.PasswordEncryptionCheck
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.client.IdentityStoreCheck
+java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.relay.RelayStoreCheck
 ```
 
 Not yet exercised:
@@ -349,8 +419,10 @@ two-client demo on Linux with JDK 25 and Maven are pending verification.
 
 ## Current limitations
 
-- The relay directory is in memory and is cleared when the relay restarts;
-  stored client identities must then be deleted.
+- Replacing the whole relay store with an older, valid copy (rollback) is
+  not detected; detecting it needs a counter kept outside the relay's disk.
+- A crash between writing a record and writing the index leaves an extra
+  record file; the next start reports it and the operator must remove it.
 - An incoming message that arrives while a line is half-typed covers the
   typed text on screen. The text is not lost: pressing Enter still sends all
   of it.

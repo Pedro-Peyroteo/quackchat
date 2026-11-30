@@ -80,7 +80,7 @@ The architecture document condenses these; this file keeps the alternatives and 
 - **Why:** A crashed client leaves a half-open connection; rejecting would lock the owner out until it times out. A successful login requires the private key, so a second login is either the owner or a key thief. A key thief can log in whenever the owner is offline under either policy; with newest-wins, the owner sees the takeover when online.
 - **Consequences:** Threat table row: key theft is detectable but not preventable without revocation. Login proves possession of the Ed25519 key only, not the RSA key.
 
-## D9 — Relay restart forgets identities (temporary)
+## D9 — Relay restart forgets identities (temporary; superseded by D14)
 
 - **Date:** 2026-11-24
 - **Decision:** Until the relay directory is persisted (piece 5), a relay restart forgets all registrations. A client with an identity file then fails to log in and shows a clear error. It does not register again automatically.
@@ -98,7 +98,7 @@ The architecture document condenses these; this file keeps the alternatives and 
   - **Iterations:** OWASP recommends 600,000 for PBKDF2-HMAC-SHA256, so each password guess costs an attacker 600,000 HMAC computations. Measured: 224 ms per derivation on Windows 11, JDK 25.0.5.1 (`PasswordEncryptionCheck`, 2026-11-24). This was the first derivation in the process, so it includes JVM and crypto-provider start-up and slightly overstates the normal cost. The figure is what a user pays per unlock, not what an attacker pays: dedicated hardware such as GPUs computes PBKDF2-HMAC-SHA256 much faster, which is why the count is set from a published recommendation rather than from this measurement.
   - **Bounds:** the minimum equals the default because no weaker file exists; accepting fewer would only help an attacker who edits a file. The maximum stops a tampered file from stalling the program.
   - **AES-256:** the password, not the key size, limits security, so AES-128 would be defensible too. AES-256 costs nothing here and matches the relay store design. Message keys stay at 128 bits because each protects a single message.
-- **Consequences:** Security still depends on password strength; PBKDF2 only slows guessing and is not memory-hard. Java cannot guarantee secrets are wiped from memory, so wiping is best-effort. Deriving 64 bytes with PBKDF2-HMAC-SHA256 runs the full iteration count twice while an attacker needs only the first 32 bytes; to be reconsidered for the relay store.
+- **Consequences:** Security still depends on password strength; PBKDF2 only slows guessing and is not memory-hard. Java cannot guarantee secrets are wiped from memory, so wiping is best-effort. Deriving 64 bytes with PBKDF2-HMAC-SHA256 runs the full iteration count twice while an attacker needs only the first 32 bytes; resolved by D14, which derives a single 32-byte key (`MAX_DERIVED_BYTES` is now 32).
 
 ## D11 — Identity file is never overwritten
 
@@ -153,6 +153,37 @@ The architecture document condenses these; this file keeps the alternatives and 
   - Wrong arguments, including a bad port, now give a one-line error instead of a stack trace.
 
 ---
+
+## D14 — Relay store: encryption and integrity (module C)
+
+- **Date:** 2026-11-30
+- **Decision:**
+  - **Layout:** `relay-data/index.bin` plus one file per record in `relay-data/records/<id>.bin`. The id is 16 random bytes in hex, so file names reveal nothing. Today the only records are registrations (the credential); queued messages and group lists will be added as new record types.
+  - **Key:** one AES-256 key from PBKDF2-HMAC-SHA256 over the operator's store password, with the D10 parameters. The salt and iteration count are fixed when the store is created. The key stays in memory while the relay runs.
+  - **Index:** a 37-byte cleartext header (magic `QCRS`, version, iterations, salt, nonce), authenticated as GCM associated data, then the AES-GCM encryption of an update counter and, for each record, its id, type, owner and the SHA-256 of its file. A new nonce on every write.
+  - **Records:** nonce plus AES-GCM ciphertext; the associated data is a context string, the record id and the type.
+  - **Start-up check:** (1) the index's GCM tag; (2) the record files match the index exactly, so a missing file is a removal and an extra one an insertion; (3) each file's SHA-256 matches the index, which catches an edit or a swap; (4) each record's own GCM tag. Then each stored credential is verified again with the relay's public key and must name its owner. Any failure stops the relay with one line.
+  - **Creation:** `RelayMain --init-store` creates an empty store and never overwrites one. A normal start without a store refuses.
+  - **Writes:** an add writes the record, then the index; a remove writes the index, then deletes the file. Each write goes to a temporary file and is moved into place in one step. One lock covers all store operations. A registration is stored before `REGISTER_SUCCESS` is sent; if storing fails, the client gets `ERROR` and nothing is registered.
+  - **Password:** `QUACKCHAT_RELAY_STORE_PASSWORD`, separate from the keystore password.
+- **Alternatives:**
+  - A separate HMAC key and an HMAC over the index, as planned in Phase 1.
+  - A cleartext index protected only by a MAC.
+  - Creating the store automatically on the first start.
+  - Reusing the keystore password for the store.
+- **Why:**
+  - AES-GCM's tag is already a MAC over the index and its header, under a key only the operator's password gives. A second MAC over the same bytes adds nothing, and deriving one key instead of two avoids the D10 64-byte cost.
+  - An encrypted index also hides who is registered and, later, who has pending messages.
+  - Hashing each file in the index binds the whole set to one tag, so removal, insertion and swaps are caught, not just edits.
+  - Automatic creation would turn a deleted store into a silently empty relay.
+  - Separate passwords mean that leaking one does not give the other: the keystore password lets someone sign credentials, the store password lets someone read and change the store.
+  - Re-verifying credentials means that even someone with the store password cannot add an identity without the relay's signing key.
+- **Consequences:**
+  - Replacing the whole store with an older valid copy (rollback) is not detected; this needs a counter kept outside the relay's disk. To revisit after Entrega 2.
+  - A compromised running relay sees everything it holds in memory, including the store key.
+  - A crash between the two writes of an add leaves an extra record file that the next start reports; the operator removes it by hand.
+  - Identity files from before the store are unknown to the relay and must be deleted once.
+  - Report question (module C): end-to-end encryption already hides message contents from the relay. The store encryption protects what the relay itself keeps (who is registered, credentials, later queued messages and group lists) against someone who copies or edits the disk while the relay is stopped.
 
 ## Open questions
 

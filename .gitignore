@@ -48,3 +48,6 @@ build/
 
 # Per-client identity files (encrypted private keys).
 /clients/
+
+# The relay's encrypted store (registrations, later queued messages).
+/relay-data/
