@@ -138,7 +138,8 @@ public class ClientMain {
                             output);
 
                     // From here on, only the link's reader thread reads the connection.
-                    RelayLink link = new RelayLink(conn, in, out, inbox, output);
+                    RelayLink link = new RelayLink(conn, in, out, inbox, output,
+                            identity, me.signingKeys().getPrivate());
                     link.start();
 
                     // Printed before the command thread starts, so the
@@ -481,7 +482,7 @@ public class ClientMain {
 
         MessageCodec.Header messageHeader = MessageCodec.readHeader(messagePayload);
 
-        // The relay confirms each forwarded message or reports why it could not.
+        // The relay confirms each stored message or reports why it could not.
         Frame sendResult = link.request(
                 new Frame(MessageType.SEND_MESSAGE, messagePayload));
 
@@ -491,12 +492,20 @@ public class ClientMain {
         }
 
         if (sendResult.type() != MessageType.SEND_ACCEPTED
-                || sendResult.payload().length != 0) {
+                || sendResult.payload().length != 1) {
             throw new IOException("Expected a send confirmation");
         }
 
+        // One status byte: pushed to the online contact, or stored until they log in (D15).
+        String status = switch (sendResult.payload()[0]) {
+            case ProtocolConfig.SEND_STATUS_DELIVERED -> "delivered";
+            case ProtocolConfig.SEND_STATUS_STORED -> "stored until " + contact + " logs in";
+            default -> throw new IOException("Unknown send status");
+        };
+
         System.out.println("[*] Sent message " + messageHeader.messageId()
-                + " to " + contact + " (" + messagePayload.length + " bytes)");
+                + " to " + contact + " (" + status + ", "
+                + messagePayload.length + " bytes)");
     }
 
     /**

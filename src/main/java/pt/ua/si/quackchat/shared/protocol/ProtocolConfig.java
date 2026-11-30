@@ -18,5 +18,11 @@ public final class ProtocolConfig {
     // Maximum age of a challenge when its proof is received.
     public static final int CHALLENGE_TIMEOUT_MILLIS = 30_000;
 
+    // SEND_ACCEPTED status: stored, and pushed to the online recipient.
+    public static final int SEND_STATUS_DELIVERED = 1;
+
+    // SEND_ACCEPTED status: stored until the recipient logs in.
+    public static final int SEND_STATUS_STORED = 2;
+
     private ProtocolConfig() {}
 }

@@ -1,5 +1,6 @@
 package pt.ua.si.quackchat.client;
 
+import pt.ua.si.quackchat.shared.protocol.AckCodec;
 import pt.ua.si.quackchat.shared.protocol.Frame;
 import pt.ua.si.quackchat.shared.protocol.FrameCodec;
 import pt.ua.si.quackchat.shared.protocol.MessageType;
@@ -11,6 +12,8 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.PrivateKey;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -23,6 +26,9 @@ import java.util.concurrent.TimeUnit;
  * other frame to the thread waiting in {@link #request(Frame)}. Requests are
  * sent one at a time and the relay answers each with exactly one reply, so
  * a reply always belongs to the request being waited on.
+ *
+ * After each delivery, the reader thread sends a signed acknowledgement so
+ * the relay deletes its stored copy (D15). Acknowledgements get no reply.
  */
 final class RelayLink {
     // How long a command waits for the relay's reply.
@@ -37,6 +43,13 @@ final class RelayLink {
     private final DataOutputStream out;
     private final ClientInbox inbox;
     private final ChatOutput output;
+    private final String identity;
+    private final PrivateKey signingKey;
+
+    // Commands and acknowledgements write from different threads.
+    // A separate lock: request() holds its own lock while waiting, and the
+    // reader thread must still be able to write acknowledgements meanwhile.
+    private final Object writeLock = new Object();
 
     private final BlockingQueue<Frame> replies = new LinkedBlockingQueue<>();
     private final Thread reader = new Thread(this::readFrames, "relay-reader");
@@ -52,14 +65,19 @@ final class RelayLink {
      * @param out the connection's output stream
      * @param inbox verifies and displays deliveries
      * @param output prints relay errors and the disconnect line
+     * @param identity this client's identity, named in acknowledgements
+     * @param signingKey this client's Ed25519 key, which signs acknowledgements
      */
     RelayLink(Socket socket, DataInputStream in, DataOutputStream out,
-              ClientInbox inbox, ChatOutput output) {
+              ClientInbox inbox, ChatOutput output,
+              String identity, PrivateKey signingKey) {
         this.socket = socket;
         this.in = in;
         this.out = out;
         this.inbox = inbox;
         this.output = output;
+        this.identity = identity;
+        this.signingKey = signingKey;
     }
 
     /**
@@ -94,8 +112,10 @@ final class RelayLink {
         awaitingReply = true;
 
         try {
-            FrameCodec.write(out, request);
-            out.flush();
+            synchronized (writeLock) {
+                FrameCodec.write(out, request);
+                out.flush();
+            }
 
             Frame reply = replies.poll(REPLY_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
 
@@ -140,6 +160,24 @@ final class RelayLink {
     }
 
     /**
+     * Sends a signed acknowledgement for a delivered envelope. No reply follows.
+     */
+    private void acknowledge(byte[] envelope) {
+        try {
+            byte[] ack = AckCodec.sign(identity, envelope, signingKey);
+            synchronized (writeLock) {
+                FrameCodec.write(out, new Frame(MessageType.ACK_MESSAGE, ack));
+                out.flush();
+            }
+        } catch (IOException | GeneralSecurityException e) {
+            // Not acknowledged: the relay keeps it and delivers it again later.
+            if (!closedByUs) {
+                output.incomingError("[!] Could not acknowledge message: " + e.getMessage());
+            }
+        }
+    }
+
+    /**
      * Runs on the reader thread until the connection ends.
      */
     private void readFrames() {
@@ -149,6 +187,10 @@ final class RelayLink {
 
                 if (frame.type() == MessageType.DELIVER_MESSAGE) {
                     inbox.display(frame.payload());
+
+                    // Acknowledge even a rejected or duplicate envelope:
+                    // it means "received", and stops it being delivered again.
+                    acknowledge(frame.payload());
                 } else if (awaitingReply) {
                     replies.add(frame);
                 } else if (frame.type() == MessageType.ERROR) {

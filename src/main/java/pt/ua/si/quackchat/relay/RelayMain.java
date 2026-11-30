@@ -104,9 +104,14 @@ public class RelayMain {
             Arrays.fill(password, '\0');
         }
 
-        ClientDirectory directory = openDirectory(relayPublicKey);
+        RelayStore store = openStore();
+        ClientDirectory directory = new ClientDirectory(store, relayPublicKey);
+        MessageQueue queue = new MessageQueue(store);
+        System.out.println("[*] Relay store verified: " + store.records().size()
+                + " records (" + directory.registeredCount() + " registered identities, "
+                + queue.size() + " stored messages), update " + store.updateCounter());
 
-        try (RelayServer relay = new RelayServer(port, relaySigningKey, directory)) {
+        try (RelayServer relay = new RelayServer(port, relaySigningKey, directory, queue)) {
             System.out.println("[*] Relay listening on port " + relay.port());
             relay.serve();
         }
@@ -126,9 +131,9 @@ public class RelayMain {
     }
 
     /**
-     * Opens the relay store, checking its integrity, and loads registrations.
+     * Opens the relay store, checking its integrity.
      */
-    private static ClientDirectory openDirectory(PublicKey relayPublicKey)
+    private static RelayStore openStore()
             throws IOException, GeneralSecurityException {
         char[] password = requiredPassword("QUACKCHAT_RELAY_STORE_PASSWORD");
         RelayStore store;
@@ -145,11 +150,7 @@ public class RelayMain {
             Arrays.fill(password, '\0');
         }
 
-        ClientDirectory directory = new ClientDirectory(store, relayPublicKey);
-        System.out.println("[*] Relay store verified: " + store.records().size()
-                + " records, " + directory.registeredCount()
-                + " registered identities, update " + store.updateCounter());
-        return directory;
+        return store;
     }
 
     /**

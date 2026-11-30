@@ -27,11 +27,15 @@ public final class RelayServer implements AutoCloseable {
     // Share registered credentials across all sessions handled by this relay.
     private final ClientDirectory directory;
 
+    // Messages kept until their recipients acknowledge them.
+    private final MessageQueue queue;
+
     public RelayServer(int port, PrivateKey relaySigningKey,
-                       ClientDirectory directory) throws IOException {
+                       ClientDirectory directory, MessageQueue queue) throws IOException {
         this.relaySigningKey =
                 Objects.requireNonNull(relaySigningKey, "relaySigningKey");
         this.directory = Objects.requireNonNull(directory, "directory");
+        this.queue = Objects.requireNonNull(queue, "queue");
 
         listener = new ServerSocket(port);  //  Socket created to listen Server | Wait for new connections
         workers = new ThreadPoolExecutor(
@@ -98,7 +102,7 @@ public final class RelayServer implements AutoCloseable {
     private void handle(Socket client) {
         try (Socket connection = client) {
             System.out.println("[*] Client connected: " + connection.getRemoteSocketAddress());
-            RelaySession.handle(connection, relaySigningKey, directory);
+            RelaySession.handle(connection, relaySigningKey, directory, queue);
             // Reached only when the session ended without an exception.
             System.out.println("[*] Client disconnected: " + connection.getRemoteSocketAddress());
         } catch (SocketException e) {

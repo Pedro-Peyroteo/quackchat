@@ -47,8 +47,13 @@ public enum MessageType {
     // Confirm the login; empty payload.
     LOGIN_SUCCESS(15),
 
-    // Confirm that a message was forwarded to its recipient; empty payload.
-    SEND_ACCEPTED(16);
+    // Confirm that the relay stored a message; one status byte:
+    // ProtocolConfig.SEND_STATUS_DELIVERED or SEND_STATUS_STORED (D15).
+    SEND_ACCEPTED(16),
+
+    // Acknowledge a delivered message so the relay deletes it (AckCodec).
+    // The only request without a reply (D15).
+    ACK_MESSAGE(17);
 
     // Store the code that belongs to this enum constant.
     // final prevents reassignment after construction.

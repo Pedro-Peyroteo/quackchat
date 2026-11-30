@@ -63,7 +63,10 @@ public final class RelayStore {
     /** What a record holds. Codes are stored on disk; never reuse one. */
     public enum RecordType {
         // Contents: the relay-signed credential of a registered identity.
-        REGISTRATION(1);
+        REGISTRATION(1),
+
+        // Contents: a message envelope waiting for its recipient's acknowledgement.
+        QUEUED_MESSAGE(2);
 
         private final int code;
 

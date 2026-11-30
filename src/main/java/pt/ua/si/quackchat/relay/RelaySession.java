@@ -14,6 +14,7 @@ import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -25,9 +26,11 @@ import java.util.concurrent.TimeUnit;
  * credential. A returning client logs in instead: it names its identity and
  * signs a fresh challenge, which the relay checks against the signing key
  * stored at registration. An authenticated connection can request other
- * users' credentials and submit protected messages, which the relay forwards
- * to online recipients without decrypting them. PING is answered with PONG
- * at any time.
+ * users' credentials and submit protected messages. The relay stores every
+ * message without decrypting it, pushes it to the recipient if online, and
+ * deletes it only after the recipient's signed acknowledgement; messages
+ * still stored are pushed when the recipient logs in (D15). PING is
+ * answered with PONG at any time.
  *
  * Each connection gets its own RelaySession object, so the session's state
  * lives in fields and each frame type has its own handler method.
@@ -54,6 +57,7 @@ public final class RelaySession {
     private final Socket conn;
     private final PrivateKey relaySigningKey;
     private final ClientDirectory directory;
+    private final MessageQueue queue;
 
     // All responses and forwarded messages share this synchronized writer.
     private ClientConnection clientConnection;
@@ -79,10 +83,11 @@ public final class RelaySession {
     private String identity;
 
     private RelaySession(Socket conn, PrivateKey relaySigningKey,
-                         ClientDirectory directory) {
+                         ClientDirectory directory, MessageQueue queue) {
         this.conn = conn;
         this.relaySigningKey = relaySigningKey;
         this.directory = directory;
+        this.queue = queue;
     }
 
     /**
@@ -97,12 +102,14 @@ public final class RelaySession {
      * @param conn the connected client socket
      * @param relaySigningKey the relay's Ed25519 key used to sign credentials
      * @param directory the shared directory of credentials and online clients
+     * @param queue the shared store of messages awaiting acknowledgement
      * @throws IOException if reading or writing fails, a read times out,
      *                     or the client violates the protocol
      */
     public static void handle(Socket conn, PrivateKey relaySigningKey,
-                              ClientDirectory directory) throws IOException {
-        new RelaySession(conn, relaySigningKey, directory).run();
+                              ClientDirectory directory, MessageQueue queue)
+            throws IOException {
+        new RelaySession(conn, relaySigningKey, directory, queue).run();
     }
 
     /**
@@ -129,6 +136,7 @@ public final class RelaySession {
                     case LOGIN_PROOF -> handleLoginProof(request);
                     case DISCOVER_REQUEST -> handleDiscover(request);
                     case SEND_MESSAGE -> handleSend(request);
+                    case ACK_MESSAGE -> handleAck(request);
                     default -> throw new IOException(
                             "Unexpected message type: " + request.type());
                 }
@@ -296,6 +304,10 @@ public final class RelaySession {
         authenticate(provedIdentity, new Frame(MessageType.LOGIN_SUCCESS, new byte[0]));
 
         System.out.println("[*] Logged in " + provedIdentity);
+
+        // The login proof is the recipient's signature over a fresh challenge,
+        // so only now are its stored messages released (D15).
+        deliverStored();
     }
 
     /**
@@ -322,12 +334,17 @@ public final class RelaySession {
     }
 
     /**
-     * Forwards a protected message to its recipient if they are online.
+     * Stores a protected message, then pushes it to its recipient if online.
+     *
+     * Every message is stored first and deleted only after the recipient's
+     * signed acknowledgement, so a connection that only looks alive cannot
+     * lose it (D15). The reply's status byte tells the sender which case applied.
      */
     private void handleSend(Frame request) throws IOException {
         requireState(State.AUTHENTICATED, "Authenticate before sending messages");
 
         // Read routing metadata, the recipient independently authenticates it.
+        // readHeader also rejects envelopes above the maximum size.
         MessageCodec.Header header = MessageCodec.readHeader(request.payload());
 
         // Bind the claimed sender to the identity proved on this connection.
@@ -335,31 +352,111 @@ public final class RelaySession {
             throw new IOException("Message sender does not match this connection");
         }
 
-        ClientConnection recipient = directory.findOnline(header.recipient());
-
-        if (recipient == null) {
-            clientConnection.send(new Frame(MessageType.ERROR,
-                    "Recipient is offline".getBytes(StandardCharsets.UTF_8)));
+        // Never keep messages for names nobody registered.
+        if (directory.find(header.recipient()) == null) {
+            sendError("Unknown recipient");
             return;
         }
 
+        boolean stored;
         try {
-            // Forward the original payload without decrypting or re-encoding it.
-            recipient.send(new Frame(MessageType.DELIVER_MESSAGE, request.payload()));
-
-            // Every request gets exactly one reply, so the sender can tell
-            // which request a later error belongs to (D12).
-            clientConnection.send(new Frame(MessageType.SEND_ACCEPTED, new byte[0]));
-
-            System.out.println("[*] Forwarded message "
-                    + header.messageId() + " from " + header.sender()
-                    + " to " + header.recipient());
+            stored = queue.add(header.recipient(), request.payload());
         } catch (IOException e) {
-            directory.markOffline(header.recipient(), recipient);
-
-            clientConnection.send(new Frame(MessageType.ERROR,
-                    "Could not forward message".getBytes(StandardCharsets.UTF_8)));
+            System.err.println("[!] Could not store message " + header.messageId()
+                    + ": " + e.getMessage());
+            sendError("Message could not be stored");
+            return;
         }
+
+        if (!stored) {
+            sendError("Recipient's queue is full");
+            return;
+        }
+
+        int status = ProtocolConfig.SEND_STATUS_STORED;
+        ClientConnection recipient = directory.findOnline(header.recipient());
+
+        if (recipient != null) {
+            try {
+                // Forward the original payload without decrypting or re-encoding it.
+                recipient.send(new Frame(MessageType.DELIVER_MESSAGE, request.payload()));
+                status = ProtocolConfig.SEND_STATUS_DELIVERED;
+            } catch (IOException e) {
+                // Still stored: it is pushed again at the recipient's next login.
+                directory.markOffline(header.recipient(), recipient);
+            }
+        }
+
+        // Every request gets exactly one reply, so the sender can tell
+        // which request a later error belongs to (D12).
+        clientConnection.send(new Frame(MessageType.SEND_ACCEPTED, new byte[] {(byte) status}));
+
+        System.out.println("[*] Stored message " + header.messageId()
+                + " from " + header.sender() + " to " + header.recipient()
+                + (status == ProtocolConfig.SEND_STATUS_DELIVERED
+                        ? "; forwarded" : "; recipient offline"));
+    }
+
+    /**
+     * Deletes a stored message after the recipient's signed acknowledgement.
+     *
+     * No reply is sent, not even an error (D15): the client's reader thread
+     * sends acknowledgements and cannot wait for a reply, and a reply could
+     * be mistaken for the answer to a command. An unknown hash is ignored
+     * (the message was already deleted); a bad signature ends the session.
+     */
+    private void handleAck(Frame request) throws IOException {
+        requireState(State.AUTHENTICATED, "Authenticate before acknowledging messages");
+
+        AckCodec.Ack ack = AckCodec.decode(request.payload());
+
+        try {
+            if (!AckCodec.verify(identity, ack, directory.findSigningKey(identity))) {
+                throw new IOException("Invalid acknowledgement signature");
+            }
+        } catch (GeneralSecurityException e) {
+            throw new IOException("Could not verify acknowledgement", e);
+        }
+
+        byte[] deleted;
+        try {
+            // Only this identity's own messages can match.
+            deleted = queue.acknowledge(identity, ack.hash());
+        } catch (IOException e) {
+            // The message stays stored and is delivered again later.
+            System.err.println("[!] Could not delete acknowledged message for "
+                    + identity + ": " + e.getMessage());
+            return;
+        }
+
+        if (deleted != null) {
+            System.out.println("[*] " + identity + " acknowledged message "
+                    + MessageCodec.readHeader(deleted).messageId() + "; deleted");
+        }
+    }
+
+    /**
+     * Pushes every message stored for the logged-in identity, oldest first.
+     */
+    private void deliverStored() throws IOException {
+        List<byte[]> stored = queue.pending(identity);
+
+        for (byte[] envelope : stored) {
+            clientConnection.send(new Frame(MessageType.DELIVER_MESSAGE, envelope));
+        }
+
+        if (!stored.isEmpty()) {
+            System.out.println("[*] Delivered " + stored.size()
+                    + " stored messages to " + identity);
+        }
+    }
+
+    /**
+     * Sends an ERROR reply with a short reason.
+     */
+    private void sendError(String reason) throws IOException {
+        clientConnection.send(new Frame(MessageType.ERROR,
+                reason.getBytes(StandardCharsets.UTF_8)));
     }
 
     /**
