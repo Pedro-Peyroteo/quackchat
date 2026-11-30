@@ -185,9 +185,39 @@ The architecture document condenses these; this file keeps the alternatives and 
   - Identity files from before the store are unknown to the relay and must be deleted once.
   - Report question (module C): end-to-end encryption already hides message contents from the relay. The store encryption protects what the relay itself keeps (who is registered, credentials, later queued messages and group lists) against someone who copies or edits the disk while the relay is stopped.
 
+## D15 — Offline queue: store until a signed acknowledgement
+
+- **Date:** 2026-11-30
+- **Decision:**
+  - **Store every message.** The relay saves each envelope in the relay store (D14, record type `QUEUED_MESSAGE`, owner = recipient) before trying to deliver it, whether the recipient is online or not. It deletes it only after the recipient's acknowledgement.
+  - **Reply to the sender.** `SEND_ACCEPTED` keeps D12's one reply per request, now with one status byte: 1 = stored and pushed to the online recipient, 2 = stored, recipient offline. The old `Recipient is offline` error is gone.
+  - **Release on login.** Right after `LOGIN_SUCCESS`, the relay pushes the identity's stored messages, oldest first, as ordinary `DELIVER_MESSAGE` frames. The recipient is always the identity proved on the connection, never a name from a request.
+  - **Signed acknowledgement.** New type `ACK_MESSAGE` (17): SHA-256 of the delivered envelope, plus an Ed25519 signature over `F("QuackChat:message-ack:v1") || F(identity) || F(hash)`. The relay checks it with the key stored at registration and deletes the matching message from that identity's own queue only.
+  - **Acknowledge everything received.** The client acknowledges every delivered envelope after handling it, whether accepted, rejected as invalid, or a duplicate: an acknowledgement means "received", not "valid".
+  - **No reply to an acknowledgement.** The one exception to D12. An unknown hash is ignored (already deleted, for example after a double delivery); a bad signature ends the session.
+  - **Limits.** The recipient must be registered (`Unknown recipient`). At most 100 stored messages per recipient (`Recipient's queue is full`). Envelopes keep their existing size limit (about 7 KB). No expiry.
+- **Alternatives:**
+  - Store only when the recipient is offline (Phase 1 wording).
+  - A separate `SEND_STORED` message type instead of the status byte.
+  - An explicit signed fetch with its own challenge (`FETCH_REQUEST`, `FETCH_CHALLENGE`, `FETCH_PROOF`).
+  - Unsigned acknowledgements; acknowledging only valid messages.
+  - Deleting stored messages after a fixed time (for example 72 hours).
+- **Why:**
+  - A connection can look alive after the client has gone (sleep, half-open TCP); storing first means such a message is delivered again at the next login instead of being lost. Online and offline delivery share one path.
+  - Phase 1 (section 4.3) said the fetch would be signed and bound to a fresh challenge. The login proof is exactly that: a signature with the registered key over a fresh challenge, on the same connection. A second challenge on that connection would prove nothing more and cost a round trip.
+  - Without TLS, someone on the path could drop a delivery and inject an acknowledgement, so the relay forgets a message the recipient never got. With a signature, the worst they can do is drop it; the relay keeps it.
+  - The hash works even for an envelope the client cannot parse. Acknowledging rejected envelopes stops a broken one from being delivered at every login forever.
+  - The client's reader thread sends acknowledgements and cannot wait for a reply that only it can read; with no reply at all, nothing can be mistaken for the answer to a command.
+  - The limits stop a client from filling the relay's disk with messages for made-up or single recipients. Expiry was dropped: the statement asks that messages reach recipients who were offline, and expiry would silently break that.
+- **Consequences:**
+  - A message received but not acknowledged before the client stopped is delivered and shown again at the next login, until seen message IDs are persisted (open question below).
+  - Threat A13 (fetching someone else's stored messages) is mitigated by releasing stored messages only to the identity proved on the connection; acknowledgements are bound to the identity and checked against its registered key.
+  - The relay still learns who has stored messages, how many and when they are collected (metadata). Open registration means many identities could fill many queues; rate limiting is out of scope.
+  - Phase 1 section 4.3 of the architecture document is updated to describe this flow.
+
 ## Open questions
 
 - **Group sends and the admin:** section 4.4 requires the admin to confirm the member-list version before every send, which blocks the group while the admin is offline. To be reconsidered before implementing module B.
-- **Replay protection across restarts:** seen message IDs are kept only in memory; to be persisted in the client directory (piece 8).
+- **Replay protection across restarts:** seen message IDs are kept only in memory; to be persisted next to the client's identity file. Also stops the duplicate display after an unacknowledged delivery (D15).
 - **A more chat-like interface:** typed text can still be covered by an incoming message (D13). Options from D12: terminal control codes, raw keyboard input with line redrawing, or a Swing window (the only clean fix within JDK-only). Keep it simple; after Entrega 2.
 - **End of input:** when input ends, the client keeps receiving until Ctrl+C (D12); to be revisited.

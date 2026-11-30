@@ -117,7 +117,7 @@ java -cp target/classes pt.ua.si.quackchat.relay.RelayMain
 ```
 
 ```text
-[*] Relay store verified: 0 records, 0 registered identities, update 1
+[*] Relay store verified: 0 records (0 registered identities, 0 stored messages), update 1
 [*] Relay listening on port 5000
 ```
 
@@ -199,7 +199,7 @@ Alice discovers and verifies Bob's credential, then sends the message:
 
 ```text
 [*] Discovered and verified bob (credential issued at <time>)
-[*] Sent message <message UUID> to bob (<size> bytes)
+[*] Sent message <message UUID> to bob (delivered, <size> bytes)
 ```
 
 Bob should print:
@@ -209,7 +209,8 @@ Bob should print:
 alice: This is our Phase 2 demo!
 ```
 
-The same UUID appears in the relay's forwarding log. Bob can reply with
+The same UUID appears in the relay's log: the relay stores the message,
+forwards it, and deletes it once Bob's client acknowledges it. Bob can reply with
 `/msg alice ...`, and later messages to the same contact reuse the
 credential verified the first time.
 
@@ -232,8 +233,8 @@ Commands:
 /quit                  disconnect and exit
 ```
 
-A failed command, such as a message to an offline or unknown contact, prints
-one error line and the client keeps running. Ctrl+C also stops a client.
+A failed command, such as a message to an unknown contact, prints one error
+line and the client keeps running. Ctrl+C also stops a client.
 
 Commands can also be piped in, for example from a script:
 
@@ -246,6 +247,30 @@ Commands can also be piped in, for example from a script:
 Piped input is not a terminal, so set the password in
 `QUACKCHAT_CLIENT_PASSWORD` first. After the piped commands, the client keeps
 receiving messages until Ctrl+C.
+
+### Send to an offline contact
+
+Stop Bob (`/quit`), then send from Alice:
+
+```text
+> /msg bob Are you there?
+[*] Sent message <message UUID> to bob (stored until bob logs in, <size> bytes)
+```
+
+Start Bob again. Right after logging in, he receives what was stored, oldest
+first:
+
+```text
+[*] Logged in as bob
+[*] Ready; type /help for commands
+[*] Verified message <message UUID> from alice
+alice: Are you there?
+```
+
+The relay keeps every message in its encrypted store until the recipient's
+client sends a signed acknowledgement, so stored messages also survive a relay
+restart. At most 100 messages are kept per recipient; after that, sends fail
+with `Recipient's queue is full`.
 
 ### Reconnect with a stored identity
 
@@ -345,8 +370,14 @@ store from a copy, or delete `relay-data/` and `clients/` and run
     identity and the challenge. The relay verifies the signature with the
     signing key stored at registration.
 
-The relay forwards the original protected payload and does not decrypt it.
-Routing identities and other metadata remain visible.
+13. The relay stores every message in its encrypted store (D14) before
+    forwarding it, and releases stored messages only to a connection that has
+    just logged in as the recipient. The recipient's client acknowledges each
+    delivery with an Ed25519 signature over its SHA-256; only then does the
+    relay delete it.
+
+The relay stores and forwards the original protected payload and does not
+decrypt it. Routing identities and other metadata remain visible.
 
 ---
 
@@ -359,7 +390,6 @@ Manually observed:
 - Bob verifies and decrypts a custom message forwarded through the relay.
 - Duplicate identities are rejected.
 - Unknown contacts are rejected.
-- Offline recipients are rejected while their credentials remain discoverable.
 - Abrupt disconnects are reported without the observed connection-reset
   stack traces during established sessions.
 
@@ -374,8 +404,13 @@ Phase 2 additions, observed in local runs:
   messages flow. With the relay stopped, an edited record, a deleted record,
   a wrong store password, a missing store and a second `--init-store` are
   each refused with one line and exit code 1.
+- Offline queue: a message to an online contact is reported as delivered
+  and deleted after the acknowledgement; messages to an offline contact are
+  reported as stored and arrive, oldest first, when the contact logs in, also
+  after a relay restart; each is deleted only after its acknowledgement; the
+  101st pending message is refused and the 100 stored ones are delivered.
 - Interactive messaging: several `/msg` commands in one run, with a contact
-  discovered only once; an offline recipient, an unknown contact, an invalid
+  discovered only once; an unknown contact, an invalid
   name and an over-long message each fail with one line, and the next
   command still works; `/quit` disconnects cleanly; accented text arrives
   intact.
@@ -393,6 +428,7 @@ java -cp target/classes:target/test-classes pt.ua.si.quackchat.shared.crypto.Sig
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.shared.crypto.PasswordEncryptionCheck
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.client.IdentityStoreCheck
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.relay.RelayStoreCheck
+java -cp target/classes:target/test-classes pt.ua.si.quackchat.relay.MessageQueueCheck
 ```
 
 **Windows (PowerShell)**
@@ -404,6 +440,7 @@ java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.shared.crypto.S
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.shared.crypto.PasswordEncryptionCheck
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.client.IdentityStoreCheck
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.relay.RelayStoreCheck
+java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.relay.MessageQueueCheck
 ```
 
 Not yet exercised:
@@ -427,13 +464,16 @@ two-client demo on Linux with JDK 25 and Maven are pending verification.
   typed text on screen. The text is not lost: pressing Enter still sends all
   of it.
 - Contacts' verified credentials are kept for the current run only.
-- Offline message storage and retrieval are not implemented.
-- Accepted message IDs are remembered only for the client process lifetime.
+- Accepted message IDs are remembered only for the client process lifetime,
+  so a message received but not acknowledged before the client stopped is
+  shown again at the next login.
+- Stored messages do not expire; each recipient can have at most 100.
+- Anyone can register, so many identities could fill many queues.
 - Credentials include issuance time; expiry and revocation are not implemented.
 - Registration and login challenges have a 30-second acceptance limit.
 - Reads have a five-second timeout until the client authenticates;
   authenticated clients can wait indefinitely for messages.
 - Without TLS, an attacker on the network path could inject frames into a
-  connection after login (to be addressed with signed requests for stored
-  messages).
+  connection after login. Acknowledgements are signed, so injected ones
+  cannot delete stored messages; the attacker can still drop traffic.
 - Usernames identify registered keys, not independently verified real-world people.
