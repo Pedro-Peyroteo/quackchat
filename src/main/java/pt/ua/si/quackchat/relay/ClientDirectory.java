@@ -1,11 +1,17 @@
 package pt.ua.si.quackchat.relay;
 
+import pt.ua.si.quackchat.shared.protocol.Credential;
+import pt.ua.si.quackchat.shared.protocol.CredentialCodec;
+
+import java.io.IOException;
+import java.security.GeneralSecurityException;
 import java.security.PublicKey;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 /**
- * Stores registered identities and their signed credentials for this relay run.
+ * Keeps registered identities and their signed credentials, backed by the
+ * encrypted relay store so registrations survive a restart (D14).
  */
 public final class ClientDirectory {
     /**
@@ -21,21 +27,81 @@ public final class ClientDirectory {
     private final ConcurrentMap<String, ClientConnection> online =
             new ConcurrentHashMap<>();
 
+    private final RelayStore store;
+
+    /**
+     * Loads every stored registration.
+     *
+     * Each credential is checked again with the relay's public key and
+     * must name the identity the index lists as its owner. The store's
+     * encryption already authenticates the records; this second check means
+     * that even someone holding the store key cannot add an identity without
+     * the relay's signing key.
+     *
+     * @param store the opened relay store
+     * @param relayPublicKey the relay's own credential-signing public key
+     * @throws IOException if a stored registration is invalid
+     * @throws GeneralSecurityException if a credential cannot be verified
+     */
+    public ClientDirectory(RelayStore store, PublicKey relayPublicKey)
+            throws IOException, GeneralSecurityException {
+        this.store = store;
+
+        for (RelayStore.StoredRecord record : store.records()) {
+            if (record.type() != RelayStore.RecordType.REGISTRATION) {
+                continue;
+            }
+
+            Credential credential = CredentialCodec.verify(
+                    record.contents(), relayPublicKey);
+            String identity = credential.registration().identity();
+
+            if (!identity.equals(record.owner())
+                    || entries.putIfAbsent(identity, new Entry(record.contents(),
+                            credential.registration().signingPublicKey())) != null) {
+                throw new IOException("Invalid stored registration " + record.id());
+            }
+        }
+    }
+
+    /**
+     * Returns how many identities are registered.
+     */
+    public int registeredCount() {
+        return entries.size();
+    }
+
     /**
      * Stores a credential only if the identity is not already registered.
+     *
+     * The credential is written to the relay store before it is added
+     * here, so a registration the client is told succeeded is never lost.
+     * Synchronized so two sessions cannot both register the same identity.
      *
      * @param identity the identity whose registration proof was verified
      * @param credentialPayload the relay-signed credential bytes
      * @param signingKey the Ed25519 key certified in that credential
      * @return true if inserted, or false if the identity already exists
+     * @throws IOException if the registration could not be stored;
+     *                     nothing is registered in that case
      */
-    public boolean register(String identity, byte[] credentialPayload,
-                            PublicKey signingKey) {
+    public synchronized boolean register(String identity, byte[] credentialPayload,
+                                         PublicKey signingKey) throws IOException {
+        if (entries.containsKey(identity)) {
+            return false;
+        }
+
         // Copy the array so callers cannot modify the stored credential.
         Entry entry = new Entry(credentialPayload.clone(), signingKey);
 
-        // Atomically check and insert, even when sessions register concurrently.
-        return entries.putIfAbsent(identity, entry) == null;
+        try {
+            store.add(RelayStore.RecordType.REGISTRATION, identity, entry.credential());
+        } catch (GeneralSecurityException e) {
+            throw new IOException("Could not encrypt the registration", e);
+        }
+
+        entries.put(identity, entry);
+        return true;
     }
 
     /**

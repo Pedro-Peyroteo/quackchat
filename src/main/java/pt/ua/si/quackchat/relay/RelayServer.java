@@ -25,11 +25,13 @@ public final class RelayServer implements AutoCloseable {
     private final PrivateKey relaySigningKey;
 
     // Share registered credentials across all sessions handled by this relay.
-    private final ClientDirectory directory = new ClientDirectory();
+    private final ClientDirectory directory;
 
-    public RelayServer(int port, PrivateKey relaySigningKey) throws IOException {
+    public RelayServer(int port, PrivateKey relaySigningKey,
+                       ClientDirectory directory) throws IOException {
         this.relaySigningKey =
                 Objects.requireNonNull(relaySigningKey, "relaySigningKey");
+        this.directory = Objects.requireNonNull(directory, "directory");
 
         listener = new ServerSocket(port);  //  Socket created to listen Server | Wait for new connections
         workers = new ThreadPoolExecutor(

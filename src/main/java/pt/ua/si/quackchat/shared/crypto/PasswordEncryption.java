@@ -27,8 +27,9 @@ public final class PasswordEncryption {
     public static final int MIN_ITERATIONS = DEFAULT_ITERATIONS;
     public static final int MAX_ITERATIONS = 10 * DEFAULT_ITERATIONS;
 
-    // Largest output any caller needs: AES and HMAC keys for the relay store.
-    public static final int MAX_DERIVED_BYTES = 64;
+    // Largest output any caller needs: one AES-256 key. Asking PBKDF2-HMAC-SHA256
+    // for more than 32 bytes would double the work for us but not for an attacker.
+    public static final int MAX_DERIVED_BYTES = KEY_BYTES;
 
     private static final SecureRandom RANDOM = new SecureRandom();
 

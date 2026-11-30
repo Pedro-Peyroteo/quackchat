@@ -3,57 +3,77 @@ package pt.ua.si.quackchat.relay;
 import pt.ua.si.quackchat.shared.protocol.ProtocolConfig;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.Key;
 import java.security.KeyStore;
 import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.security.cert.Certificate;
 import java.util.Arrays;
 
 /**
  * Entry point for the QuackChat Relay service.
  *
- * This class is responsible for starting a {@link RelayServer}
- * instance on the configured network port and keeping it running
- * to handle incoming relay connections.
+ * Usage:
+ *   RelayMain [port]        open the relay store and serve clients
+ *   RelayMain --init-store  create an empty relay store, then exit
  *
- * The listening port can be specified as a command-line argument.
- * If no argument is provided, the default relay port defined in
- * {@link ProtocolConfig#DEFAULT_RELAY_PORT} is used.
+ * The listening port defaults to {@link ProtocolConfig#DEFAULT_RELAY_PORT}.
+ * The keystore password comes from QUACKCHAT_RELAY_KEYSTORE_PASSWORD and
+ * the store password from QUACKCHAT_RELAY_STORE_PASSWORD.
  */
 public class RelayMain {
+    private static final String USAGE =
+            "Usage: RelayMain [port] | RelayMain --init-store";
+
+    // Created only by --init-store; a normal start refuses without it (D14).
+    private static final Path STORE_DIRECTORY = Path.of("relay-data");
+
     /**
-     * Starts the relay server.
+     * Runs the relay and reports any start-up failure on one line.
      *
-     * Accepts an optional command-line argument specifying the
-     * listening port. If provided, the port is validated before the
-     * server is started.
-     *
-     * @param args command-line arguments; optionally contains a single
-     *             port number
-     * @throws IOException if an I/O error occurs while creating or
-     *                     running the relay server
-     * @throws IllegalArgumentException if more than one argument is
-     *                                  supplied or if the port is invalid
+     * @param args command-line arguments; see the class description
      */
-    public static void main(String[] args) throws IOException, GeneralSecurityException {
+    public static void main(String[] args) {
+        try {
+            run(args);
+        } catch (FileAlreadyExistsException e) {
+            System.err.println("[!] A relay store already exists at "
+                    + e.getFile() + "; it was not changed");
+            System.exit(1);
+        } catch (NoSuchFileException e) {
+            System.err.println("[!] " + (e.getReason() != null
+                    ? e.getReason() + " (" + e.getFile() + ")"
+                    : "File not found: " + e.getFile()));
+            System.exit(1);
+        } catch (IOException | GeneralSecurityException
+                 | IllegalStateException | IllegalArgumentException e) {
+            System.err.println("[!] " + e.getMessage());
+            System.exit(1);
+        }
+    }
+
+    private static void run(String[] args)
+            throws IOException, GeneralSecurityException {
         if (args.length > 1) {
-            throw new IllegalArgumentException("Usage: RelayMain [port]");
+            throw new IllegalArgumentException(USAGE);
+        }
+
+        if (args.length == 1 && args[0].equals("--init-store")) {
+            initStore();
+            return;
         }
 
         int port = args.length == 1 ? parsePort(args[0]) : ProtocolConfig.DEFAULT_RELAY_PORT;
 
         // Read the local keystore password from the relay's run configuration.
-        String configuredPassword =
-                System.getenv("QUACKCHAT_RELAY_KEYSTORE_PASSWORD");
-        if (configuredPassword == null || configuredPassword.isEmpty()) {
-            throw new IllegalStateException(
-                    "Set QUACKCHAT_RELAY_KEYSTORE_PASSWORD before starting the relay");
-        }
-
-        char[] password = configuredPassword.toCharArray();
+        char[] password = requiredPassword("QUACKCHAT_RELAY_KEYSTORE_PASSWORD");
         PrivateKey relaySigningKey;
+        PublicKey relayPublicKey;
 
         try {
             // Load the persistent relay identity.
@@ -71,16 +91,76 @@ public class RelayMain {
                 throw new IOException("Relay signing key is missing");
             }
 
+            // The matching public key re-checks stored credentials at start-up.
+            Certificate certificate = keyStore.getCertificate("relay");
+            if (certificate == null) {
+                throw new IOException("Relay certificate is missing");
+            }
+
             relaySigningKey = privateKey;
+            relayPublicKey = certificate.getPublicKey();
         } finally {
             // Clear the temporary password character array.
             Arrays.fill(password, '\0');
         }
 
-        try (RelayServer relay = new RelayServer(port, relaySigningKey)) {
+        ClientDirectory directory = openDirectory(relayPublicKey);
+
+        try (RelayServer relay = new RelayServer(port, relaySigningKey, directory)) {
             System.out.println("[*] Relay listening on port " + relay.port());
             relay.serve();
         }
+    }
+
+    /**
+     * Creates an empty relay store protected by the operator's password.
+     */
+    private static void initStore() throws IOException, GeneralSecurityException {
+        char[] password = requiredPassword("QUACKCHAT_RELAY_STORE_PASSWORD");
+        try {
+            RelayStore.create(STORE_DIRECTORY, password);
+        } finally {
+            Arrays.fill(password, '\0');
+        }
+        System.out.println("[*] Created an empty relay store at " + STORE_DIRECTORY);
+    }
+
+    /**
+     * Opens the relay store, checking its integrity, and loads registrations.
+     */
+    private static ClientDirectory openDirectory(PublicKey relayPublicKey)
+            throws IOException, GeneralSecurityException {
+        char[] password = requiredPassword("QUACKCHAT_RELAY_STORE_PASSWORD");
+        RelayStore store;
+        try {
+            store = RelayStore.open(STORE_DIRECTORY, password);
+        } catch (NoSuchFileException e) {
+            // No store at all: main explains how to create one.
+            throw e;
+        } catch (IOException | GeneralSecurityException e) {
+            // One line naming the store, the cause, and that nothing was served.
+            throw new IOException("Relay store rejected: " + e.getMessage()
+                    + "; the relay did not start", e);
+        } finally {
+            Arrays.fill(password, '\0');
+        }
+
+        ClientDirectory directory = new ClientDirectory(store, relayPublicKey);
+        System.out.println("[*] Relay store verified: " + store.records().size()
+                + " records, " + directory.registeredCount()
+                + " registered identities, update " + store.updateCounter());
+        return directory;
+    }
+
+    /**
+     * Reads a required password from an environment variable.
+     */
+    private static char[] requiredPassword(String variable) {
+        String configured = System.getenv(variable);
+        if (configured == null || configured.isEmpty()) {
+            throw new IllegalStateException("Set " + variable + " before starting the relay");
+        }
+        return configured.toCharArray();
     }
 
     /**
@@ -102,7 +182,7 @@ public class RelayMain {
             }
             return port;
         } catch (NumberFormatException e) {
-            throw new IllegalArgumentException("Port must be a number between 1 and 65535", e);
+            throw new IllegalArgumentException(USAGE, e);
         }
     }
 }

@@ -209,9 +209,21 @@ public final class RelaySession {
             throw new IOException("Could not sign registration credential", e);
         }
 
-        // Reserve the identity before returning a successful registration.
-        if (!directory.register(verifiedRegistration.identity(), credentialPayload,
-                verifiedRegistration.signingPublicKey())) {
+        // Store the identity before returning a successful registration.
+        boolean registered;
+        try {
+            registered = directory.register(verifiedRegistration.identity(),
+                    credentialPayload, verifiedRegistration.signingPublicKey());
+        } catch (IOException e) {
+            System.err.println("[!] Could not store registration for "
+                    + verifiedRegistration.identity() + ": " + e.getMessage());
+            clientConnection.send(new Frame(MessageType.ERROR,
+                    "Registration could not be stored".getBytes(StandardCharsets.UTF_8)));
+            open = false;
+            return;
+        }
+
+        if (!registered) {
             clientConnection.send(new Frame(MessageType.ERROR,
                     "Identity already registered".getBytes(StandardCharsets.UTF_8)));
             open = false;
