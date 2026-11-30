@@ -68,6 +68,18 @@ public class ClientMain {
     }
 
     /**
+     * Opens the list of accepted messages, saying so when it starts a new one.
+     */
+    private static SeenMessages openSeen(Path seenFile, char[] password)
+            throws IOException, GeneralSecurityException {
+        SeenMessages seen = SeenMessages.open(seenFile, password);
+        if (seen.created()) {
+            System.out.println("[*] Started a new seen-messages file " + seenFile);
+        }
+        return seen;
+    }
+
+    /**
      * Runs the client; see {@link #main(String[])}.
      */
     private static void run(String[] args) throws IOException, GeneralSecurityException {
@@ -103,6 +115,10 @@ public class ClientMain {
                 System.out.println("[*] Loaded identity file " + identityFile);
             }
 
+            // Also checked before connecting; a modified file stops the client (D16).
+            Path seenFile = SeenMessages.pathNextTo(identityFile);
+            SeenMessages seen = returning ? openSeen(seenFile, password) : null;
+
             try (Socket conn = new Socket()) {
                 conn.connect(
                         new InetSocketAddress(host, port),
@@ -125,6 +141,7 @@ public class ClientMain {
                         // Save only after the relay's credential has been verified (D6).
                         IdentityStore.save(identityFile, me, password);
                         System.out.println("[*] Saved identity file " + identityFile);
+                        seen = openSeen(seenFile, password);
                     }
 
                     // Keep the authenticated connection open while waiting for messages.
@@ -135,7 +152,7 @@ public class ClientMain {
 
                     ClientInbox inbox = new ClientInbox(
                             identity, me.encryptionKeys().getPrivate(), trustedRelayKey,
-                            output);
+                            output, seen);
 
                     // From here on, only the link's reader thread reads the connection.
                     RelayLink link = new RelayLink(conn, in, out, inbox, output,
