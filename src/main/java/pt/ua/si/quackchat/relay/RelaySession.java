@@ -13,6 +13,7 @@ import java.security.GeneralSecurityException;
 import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -58,6 +59,7 @@ public final class RelaySession {
     private final PrivateKey relaySigningKey;
     private final ClientDirectory directory;
     private final MessageQueue queue;
+    private final GroupDirectory groups;
 
     // All responses and forwarded messages share this synchronized writer.
     private ClientConnection clientConnection;
@@ -83,11 +85,13 @@ public final class RelaySession {
     private String identity;
 
     private RelaySession(Socket conn, PrivateKey relaySigningKey,
-                         ClientDirectory directory, MessageQueue queue) {
+                         ClientDirectory directory, MessageQueue queue,
+                         GroupDirectory groups) {
         this.conn = conn;
         this.relaySigningKey = relaySigningKey;
         this.directory = directory;
         this.queue = queue;
+        this.groups = groups;
     }
 
     /**
@@ -103,13 +107,15 @@ public final class RelaySession {
      * @param relaySigningKey the relay's Ed25519 key used to sign credentials
      * @param directory the shared directory of credentials and online clients
      * @param queue the shared store of messages awaiting acknowledgement
+     * @param groups the shared store of admin-signed group membership lists
      * @throws IOException if reading or writing fails, a read times out,
      *                     or the client violates the protocol
      */
     public static void handle(Socket conn, PrivateKey relaySigningKey,
-                              ClientDirectory directory, MessageQueue queue)
+                              ClientDirectory directory, MessageQueue queue,
+                              GroupDirectory groups)
             throws IOException {
-        new RelaySession(conn, relaySigningKey, directory, queue).run();
+        new RelaySession(conn, relaySigningKey, directory, queue, groups).run();
     }
 
     /**
@@ -137,6 +143,10 @@ public final class RelaySession {
                     case DISCOVER_REQUEST -> handleDiscover(request);
                     case SEND_MESSAGE -> handleSend(request);
                     case ACK_MESSAGE -> handleAck(request);
+                    case GROUP_CREATE -> handleGroupCreate(request);
+                    case GROUP_UPDATE -> handleGroupUpdate(request);
+                    case GROUP_GET_REQUEST -> handleGroupGet(request);
+                    case SEND_GROUP_MESSAGE -> handleSendGroup(request);
                     default -> throw new IOException(
                             "Unexpected message type: " + request.type());
                 }
@@ -418,10 +428,10 @@ public final class RelaySession {
             throw new IOException("Could not verify acknowledgement", e);
         }
 
-        byte[] deleted;
+        MessageQueue.QueuedEnvelope deleted;
         try {
             // Only this identity's own messages can match.
-            deleted = queue.acknowledge(identity, ack.hash());
+            deleted = queue.acknowledgeEnvelope(identity, ack.hash());
         } catch (IOException e) {
             // The message stays stored and is delivered again later.
             System.err.println("[!] Could not delete acknowledged message for "
@@ -430,19 +440,190 @@ public final class RelaySession {
         }
 
         if (deleted != null) {
-            System.out.println("[*] " + identity + " acknowledged message "
-                    + MessageCodec.readHeader(deleted).messageId() + "; deleted");
+            if (deleted.group()) {
+                GroupMessageCodec.Header header =
+                        GroupMessageCodec.readRoutingInfo(deleted.envelope()).header();
+                System.out.println("[*] " + identity + " acknowledged group message "
+                        + header.messageId() + " in " + header.groupId() + "; deleted");
+            } else {
+                System.out.println("[*] " + identity + " acknowledged message "
+                        + MessageCodec.readHeader(deleted.envelope()).messageId() + "; deleted");
+            }
         }
+    }
+
+    /**
+     * Verifies and stores a new group created by its admin (D17).
+     */
+    private void handleGroupCreate(Frame request) throws IOException {
+        requireState(State.AUTHENTICATED, "Authenticate before creating groups");
+
+        GroupMembershipCodec.GroupMembership created;
+        try {
+            created = groups.create(request.payload(), identity, directory);
+        } catch (IOException | GeneralSecurityException e) {
+            sendError(e.getMessage() != null ? e.getMessage() : "Invalid group creation request");
+            return;
+        }
+
+        clientConnection.send(new Frame(MessageType.GROUP_ACCEPTED, new byte[0]));
+        System.out.println("[*] Created group " + created.groupId()
+                + " (v" + created.version() + ", admin " + created.admin()
+                + ", members " + created.members() + ")");
+    }
+
+    /**
+     * Verifies and stores an admin-signed membership update (add/remove member) (D17).
+     */
+    private void handleGroupUpdate(Frame request) throws IOException {
+        requireState(State.AUTHENTICATED, "Authenticate before updating groups");
+
+        GroupMembershipCodec.GroupMembership updated;
+        try {
+            updated = groups.update(request.payload(), identity, directory);
+        } catch (IOException | GeneralSecurityException e) {
+            sendError(e.getMessage() != null ? e.getMessage() : "Invalid group update request");
+            return;
+        }
+
+        clientConnection.send(new Frame(MessageType.GROUP_ACCEPTED, new byte[0]));
+        System.out.println("[*] Updated group " + updated.groupId()
+                + " (v" + updated.version() + ", admin " + updated.admin()
+                + ", members " + updated.members() + ")");
+    }
+
+    /**
+     * Returns the latest admin-signed membership list to a current group member (D17).
+     */
+    private void handleGroupGet(Frame request) throws IOException {
+        requireState(State.AUTHENTICATED, "Authenticate before querying groups");
+
+        String groupId = GroupMembershipCodec.decodeGroupId(request.payload());
+        GroupMembershipCodec.GroupMembership membership = groups.find(groupId);
+        if (membership == null) {
+            sendError("Unknown group");
+            return;
+        }
+
+        if (!membership.members().contains(identity)) {
+            sendError("Not a member of this group");
+            return;
+        }
+
+        byte[] signedBytes = groups.findSignedBytes(groupId);
+        if (signedBytes == null) {
+            sendError("Unknown group");
+            return;
+        }
+
+        clientConnection.send(new Frame(MessageType.GROUP_GET_RESPONSE, signedBytes));
+        System.out.println("[*] Returned group " + groupId + " (v"
+                + membership.version() + ") to " + identity);
+    }
+
+    /**
+     * Stores a protected group message for every recipient member and pushes it
+     * to those currently online (D17).
+     */
+    private void handleSendGroup(Frame request) throws IOException {
+        requireState(State.AUTHENTICATED, "Authenticate before sending group messages");
+
+        GroupMessageCodec.RoutingInfo routing =
+                GroupMessageCodec.readRoutingInfo(request.payload());
+        GroupMessageCodec.Header header = routing.header();
+
+        // Bind the claimed sender to the identity proved on this connection.
+        if (!identity.equals(header.sender())) {
+            throw new IOException("Group message sender does not match this connection");
+        }
+
+        GroupMembershipCodec.GroupMembership membership = groups.find(header.groupId());
+        if (membership == null) {
+            sendError("Unknown group");
+            return;
+        }
+
+        if (!membership.members().contains(identity)) {
+            sendError("Not a member of this group");
+            return;
+        }
+
+        if (header.membershipVersion() != membership.version()) {
+            sendError("Group membership changed; try again");
+            return;
+        }
+
+        List<String> expectedRecipients = new ArrayList<>(membership.members().size() - 1);
+        for (String member : membership.members()) {
+            if (!member.equals(identity)) {
+                expectedRecipients.add(member);
+            }
+        }
+
+        if (expectedRecipients.isEmpty()) {
+            sendError("Group has no other members");
+            return;
+        }
+
+        if (!routing.recipients().equals(expectedRecipients)) {
+            sendError("Group recipients do not match current membership");
+            return;
+        }
+
+        String fullRecipient;
+        try {
+            fullRecipient = queue.addGroup(expectedRecipients, request.payload());
+        } catch (IOException e) {
+            System.err.println("[!] Could not store group message " + header.messageId()
+                    + ": " + e.getMessage());
+            sendError("Group message could not be stored");
+            return;
+        }
+
+        if (fullRecipient != null) {
+            sendError(fullRecipient + "'s queue is full");
+            return;
+        }
+
+        int delivered = 0;
+        int stored = 0;
+        for (String recipientName : expectedRecipients) {
+            ClientConnection recipient = directory.findOnline(recipientName);
+            if (recipient != null) {
+                try {
+                    recipient.send(new Frame(
+                            MessageType.DELIVER_GROUP_MESSAGE, request.payload()));
+                    delivered++;
+                } catch (IOException e) {
+                    directory.markOffline(recipientName, recipient);
+                    stored++;
+                }
+            } else {
+                stored++;
+            }
+        }
+
+        clientConnection.send(new Frame(
+                MessageType.SEND_GROUP_ACCEPTED,
+                new byte[] {(byte) delivered, (byte) stored}));
+
+        System.out.println("[*] Stored group message " + header.messageId()
+                + " in " + header.groupId() + " (v" + header.membershipVersion() + ")"
+                + " from " + header.sender()
+                + " (" + delivered + " forwarded, " + stored + " offline)");
     }
 
     /**
      * Pushes every message stored for the logged-in identity, oldest first.
      */
     private void deliverStored() throws IOException {
-        List<byte[]> stored = queue.pending(identity);
+        List<MessageQueue.QueuedEnvelope> stored = queue.pendingEnvelopes(identity);
 
-        for (byte[] envelope : stored) {
-            clientConnection.send(new Frame(MessageType.DELIVER_MESSAGE, envelope));
+        for (MessageQueue.QueuedEnvelope item : stored) {
+            MessageType type = item.group()
+                    ? MessageType.DELIVER_GROUP_MESSAGE
+                    : MessageType.DELIVER_MESSAGE;
+            clientConnection.send(new Frame(type, item.envelope()));
         }
 
         if (!stored.isEmpty()) {

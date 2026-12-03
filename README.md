@@ -1,8 +1,9 @@
 # QuackChat
 
 Java TCP messaging prototype implementing registration, login with a stored
-identity, discovery and interactive, protected messaging between online
-clients. Phase 2 work in progress.
+identity, discovery, direct and group protected messaging (module B), offline
+queue with signed acknowledgements, replay protection across restarts, and an
+encrypted, integrity-checked relay store (module C).
 
 ---
 
@@ -117,7 +118,7 @@ java -cp target/classes pt.ua.si.quackchat.relay.RelayMain
 ```
 
 ```text
-[*] Relay store verified: 0 records (0 registered identities, 0 stored messages), update 1
+[*] Relay store verified: 0 records (0 registered identities, 0 groups, 0 stored messages), update 1
 [*] Relay listening on port 5000
 ```
 
@@ -139,7 +140,9 @@ relay-signed credential and both private keys, encrypted with a key derived
 from the identity's password. Next to it, `seen.bin` lists the messages the
 client has already accepted (as fingerprints, encrypted with a key from the
 same password), so an old message delivered again after a restart is
-rejected as a replay. The `clients/` directory is excluded from Git.
+rejected as a replay, and `groups.bin` records the admin and highest accepted
+membership version for each group, stopping membership rollbacks across
+restarts. The `clients/` directory is excluded from Git.
 
 - First run for an identity: the client registers, then asks for a new
   password twice and saves the file.
@@ -232,9 +235,14 @@ In a terminal, the client shows `> ` when it is ready for a command.
 Commands:
 
 ```text
-/msg <contact> <text>  send an encrypted, signed message
-/help                  show the commands
-/quit                  disconnect and exit
+/msg <contact> <text>          send an encrypted, signed message
+/group create <group> [m ...]  create a group (up to 5 members, you are admin)
+/group add <group> <member>    add a member to a group (admin only)
+/group remove <group> <member> remove a member from a group (admin only)
+/group info <group>            show the verified membership of a group
+/gmsg <group> <text>           send an encrypted, signed group message
+/help                          show the commands
+/quit                          disconnect and exit
 ```
 
 A failed command, such as a message to an unknown contact, prints one error
@@ -251,6 +259,38 @@ Commands can also be piped in, for example from a script:
 Piped input is not a terminal, so set the password in
 `QUACKCHAT_CLIENT_PASSWORD` first. After the piped commands, the client keeps
 receiving messages until Ctrl+C.
+
+### Group conversations (module B)
+
+With Alice, Bob and Carol registered, Alice creates a group (up to 5 members):
+
+```text
+> /group create clinica bob carol
+[*] Created group clinica (v1, admin: alice, members: [alice, bob, carol])
+> /gmsg clinica Consulta das 10h confirmada
+[*] Sent group message <message UUID> to clinica (v1, 2 delivered, 0 stored offline, <size> bytes)
+```
+
+Bob and Carol verify Alice's credential, signature and admin-signed membership
+list, unwrap their own RSA key envelope, and print:
+
+```text
+[*] Verified group message <message UUID> in clinica (v1) from alice
+[clinica] alice: Consulta das 10h confirmada
+```
+
+To remove a member (admin only):
+
+```text
+> /group remove clinica carol
+[*] Removed carol from clinica (v2, members: [alice, bob]); future messages use fresh keys without carol
+```
+
+After removal, Carol is rejected on `/group info` and `/gmsg`, and future
+messages from Alice or Bob (even when the admin is offline) use a fresh AES-128
+key wrapped only for `[alice, bob]` so Carol cannot decrypt them. Adding a new
+member (`/group add clinica dave`) advances to v3 without granting access to
+earlier messages.
 
 ### Send to an offline contact
 
@@ -379,6 +419,13 @@ store from a copy, or delete `relay-data/` and `clients/` and run
     just logged in as the recipient. The recipient's client acknowledges each
     delivery with an Ed25519 signature over its SHA-256; only then does the
     relay delete it.
+14. Group conversations (module B, D17) support up to 5 members with an
+    admin-signed, versioned membership list stored in `relay-data/`. Each group
+    message is encrypted once with a fresh AES-128-GCM key and 12-byte nonce,
+    wrapped individually with RSA-3072-OAEP for every other current member, and
+    signed with Ed25519 over the complete envelope (including the sender's
+    credential and the admin-signed membership list). Clients persist accepted
+    group versions in `groups.bin` to reject rollbacks across restarts.
 
 The relay stores and forwards the original protected payload and does not
 decrypt it. Routing identities and other metadata remain visible.
@@ -434,6 +481,8 @@ java -cp target/classes:target/test-classes pt.ua.si.quackchat.client.IdentitySt
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.relay.RelayStoreCheck
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.relay.MessageQueueCheck
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.client.SeenMessagesCheck
+java -cp target/classes:target/test-classes pt.ua.si.quackchat.client.GroupVersionStoreCheck
+java -cp target/classes:target/test-classes pt.ua.si.quackchat.relay.GroupCheck
 ```
 
 **Windows (PowerShell)**
@@ -447,6 +496,8 @@ java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.client.Identity
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.relay.RelayStoreCheck
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.relay.MessageQueueCheck
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.client.SeenMessagesCheck
+java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.client.GroupVersionStoreCheck
+java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.relay.GroupCheck
 ```
 
 `SeenMessagesCheck` fills the list to its 10,000-message limit, so it takes

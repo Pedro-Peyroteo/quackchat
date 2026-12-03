@@ -66,7 +66,14 @@ public final class RelayStore {
         REGISTRATION(1),
 
         // Contents: a message envelope waiting for its recipient's acknowledgement.
-        QUEUED_MESSAGE(2);
+        QUEUED_MESSAGE(2),
+
+        // Contents: the latest admin-signed membership list of a group (D17).
+        GROUP(3),
+
+        // Contents: a protected group message envelope waiting for one member's
+        // acknowledgement (D17).
+        QUEUED_GROUP_MESSAGE(4);
 
         private final int code;
 

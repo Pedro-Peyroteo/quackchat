@@ -191,6 +191,11 @@ final class RelayLink {
                     // Acknowledge even a rejected or duplicate envelope:
                     // it means "received", and stops it being delivered again.
                     acknowledge(frame.payload());
+                } else if (frame.type() == MessageType.DELIVER_GROUP_MESSAGE) {
+                    inbox.displayGroup(frame.payload());
+
+                    // Group deliveries use the same signed acknowledgement (D15, D17).
+                    acknowledge(frame.payload());
                 } else if (awaitingReply) {
                     replies.add(frame);
                 } else if (frame.type() == MessageType.ERROR) {

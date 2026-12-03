@@ -107,11 +107,14 @@ public class RelayMain {
         RelayStore store = openStore();
         ClientDirectory directory = new ClientDirectory(store, relayPublicKey);
         MessageQueue queue = new MessageQueue(store);
+        GroupDirectory groups = new GroupDirectory(store, relayPublicKey);
         System.out.println("[*] Relay store verified: " + store.records().size()
                 + " records (" + directory.registeredCount() + " registered identities, "
+                + groups.groupCount() + " groups, "
                 + queue.size() + " stored messages), update " + store.updateCounter());
 
-        try (RelayServer relay = new RelayServer(port, relaySigningKey, directory, queue)) {
+        try (RelayServer relay = new RelayServer(
+                port, relaySigningKey, directory, queue, groups)) {
             System.out.println("[*] Relay listening on port " + relay.port());
             relay.serve();
         }

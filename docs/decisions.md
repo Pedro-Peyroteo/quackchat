@@ -243,8 +243,34 @@ The architecture document condenses these; this file keeps the alternatives and 
   - A message shown just before a crash, but not yet saved, can be shown once more.
   - A relay-store rollback (D14) no longer shows users old messages: the relay delivers them again, and clients reject them as replays.
 
+## D17 — Group conversations (module B)
+
+- **Date:** 2026-12-03
+- **Decision:**
+  - **Model and size limit:** a group has an identifier (`[A-Za-z0-9_-]+`, up to 64 bytes), one admin (its creator) and 1 to 5 unique members in canonical sorted order, always including the admin (`GroupMembershipCodec`).
+  - **Admin-signed membership lists:** creation starts at `version = 1`; each add or remove increments `version` by 1. The admin signs `CONTEXT ("QuackChat:group-membership:v1") || F(groupId) || Int64 version || F(admin) || F(adminCredential) || Int32 count || count x F(member)` with its Ed25519 key. The relay stores only the latest signed membership per group in the encrypted relay store (D14, record type `GROUP`, owner = `groupId`) and re-verifies every stored group at start-up.
+  - **Admin does not need to be online to send:** resolves the open question on Phase 1 section 4.4. Because the admin signs each membership version once when creating or updating the group, any current member can fetch the latest signed list (`GROUP_GET_REQUEST` / `GROUP_GET_RESPONSE`), verify the admin's credential and signature locally, and send messages even while the admin is offline.
+  - **One symmetric encryption, per-member key envelopes:** each group message (`GroupMessageCodec`) generates a fresh AES-128 key and 12-byte GCM nonce, encrypts the plaintext once (with `CONTEXT || messageId || groupId || membershipVersion || sender` as GCM associated data), wraps that symmetric key individually with RSA-3072-OAEP for every other current member, embeds the sender's credential and the admin-signed membership list, and signs the complete envelope with the sender's Ed25519 key.
+  - **Add and remove semantics:** removing a member advances the membership version and omits that member's key envelope from all future messages, which each use a fresh AES-128 key; the relay also rejects `GROUP_GET_REQUEST` and `SEND_GROUP_MESSAGE` from non-members or outdated versions. Adding a member includes them in future versions without giving them envelopes for earlier messages.
+  - **Offline delivery and acknowledgements:** on `SEND_GROUP_MESSAGE`, the relay checks that the sender is a member, the version matches the current stored version, and the envelope recipients match every other current member; it then stores one copy per recipient in the encrypted relay store (record type `QUEUED_GROUP_MESSAGE`, owner = recipient), pushes `DELIVER_GROUP_MESSAGE` to online recipients, and deletes each recipient's copy only after that recipient's signed `ACK_MESSAGE` (D15). Reply: `SEND_GROUP_ACCEPTED` carrying two bytes (`deliveredCount`, `storedCount`).
+  - **Client-side rollback and replay protection:** each client keeps `clients/<identity>/groups.bin` (`GroupVersionStore`, magic `QCGV`, same PBKDF2 + AES-256-GCM pattern as `seen.bin`) recording `(admin, maxAcceptedVersion)` per group across restarts, rejecting membership rollbacks or admin swaps on both sends and deliveries. Group messages share `seen.bin` (D16) for replay protection across restarts.
+  - **Client commands:** `/group create <group> [m ...]`, `/group add <group> <member>`, `/group remove <group> <member>`, `/group info <group>`, and `/gmsg <group> <text>`.
+- **Alternatives:**
+  - Require the admin to stay online to co-sign or confirm the version on every send (original section 4.4 draft).
+  - A long-lived shared symmetric group key distributed by the admin and rotated on removal.
+  - Fetch the membership list from the relay inside the reader thread on every incoming group message instead of embedding it in the envelope.
+- **Why:**
+  - Requiring an online admin breaks availability whenever the admin disconnects; an admin-signed versioned list gives cryptographic authority over membership without making the admin a single point of availability failure.
+  - A fresh AES-128 key per message with per-member RSA envelopes satisfies module B's single-encryption + per-member-envelope requirement directly, avoids a separate key-distribution state machine for offline newly added members, and gives per-message key isolation (compromise of one message key affects only that message).
+  - Embedding the admin-signed membership list in each group envelope lets the client's reader thread verify membership and author authenticity locally without a round trip (which would deadlock `RelayLink`), while keeping maximum envelope size well under 12 KB (within the 64 KB frame limit).
+- **Consequences:**
+  - Report question (module B):
+    - **Before joining:** a newly added member has no RSA key envelope for messages sent before their addition and therefore cannot decrypt earlier messages (even if they obtain the ciphertexts from the network or relay).
+    - **After leaving/removal:** once removed at version `v + 1`, every future message uses a fresh AES-128 key wrapped only for the remaining members; the removed member cannot decrypt future messages (nor query or send to the group on an honest relay). Messages sent before their removal that they already received remain readable to them if they kept local copies, which cryptography cannot undo.
+  - If a group member is offline during a removal and never learns of `v + 1`, a malicious relay could temporarily withhold `v + 1` and accept a `v` message from that member until the member sees `v + 1` (standard asynchronous membership-view limitation without an online consensus service or admin co-sign). Once any member sees `v + 1`, `groups.bin` permanently rejects `v`.
+  - Metadata (group identifier, version, member list and who sends to the group) remains visible to the relay while running, and is encrypted at rest in `relay-data/` (D14).
+
 ## Open questions
 
-- **Group sends and the admin:** section 4.4 requires the admin to confirm the member-list version before every send, which blocks the group while the admin is offline. To be reconsidered before implementing module B.
 - **A more chat-like interface:** typed text can still be covered by an incoming message (D13). Options from D12: terminal control codes, raw keyboard input with line redrawing, or a Swing window (the only clean fix within JDK-only). Keep it simple; after Entrega 2.
 - **End of input:** when input ends, the client keeps receiving until Ctrl+C (D12); to be revisited.

@@ -30,12 +30,17 @@ public final class RelayServer implements AutoCloseable {
     // Messages kept until their recipients acknowledge them.
     private final MessageQueue queue;
 
+    // Admin-signed group membership lists.
+    private final GroupDirectory groups;
+
     public RelayServer(int port, PrivateKey relaySigningKey,
-                       ClientDirectory directory, MessageQueue queue) throws IOException {
+                       ClientDirectory directory, MessageQueue queue,
+                       GroupDirectory groups) throws IOException {
         this.relaySigningKey =
                 Objects.requireNonNull(relaySigningKey, "relaySigningKey");
         this.directory = Objects.requireNonNull(directory, "directory");
         this.queue = Objects.requireNonNull(queue, "queue");
+        this.groups = Objects.requireNonNull(groups, "groups");
 
         listener = new ServerSocket(port);  //  Socket created to listen Server | Wait for new connections
         workers = new ThreadPoolExecutor(
@@ -102,7 +107,7 @@ public final class RelayServer implements AutoCloseable {
     private void handle(Socket client) {
         try (Socket connection = client) {
             System.out.println("[*] Client connected: " + connection.getRemoteSocketAddress());
-            RelaySession.handle(connection, relaySigningKey, directory, queue);
+            RelaySession.handle(connection, relaySigningKey, directory, queue, groups);
             // Reached only when the session ended without an exception.
             System.out.println("[*] Client disconnected: " + connection.getRemoteSocketAddress());
         } catch (SocketException e) {

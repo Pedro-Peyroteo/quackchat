@@ -53,7 +53,32 @@ public enum MessageType {
 
     // Acknowledge a delivered message so the relay deletes it (AckCodec).
     // The only request without a reply (D15).
-    ACK_MESSAGE(17);
+    ACK_MESSAGE(17),
+
+    // Create a new group with an admin-signed version-1 membership list (D17).
+    GROUP_CREATE(18),
+
+    // Update a group's membership list (add/remove member, version + 1) (D17).
+    GROUP_UPDATE(19),
+
+    // Confirm that the relay stored a group creation or update; empty payload (D17).
+    GROUP_ACCEPTED(20),
+
+    // Request the latest admin-signed membership list for a group (D17).
+    GROUP_GET_REQUEST(21),
+
+    // Return the stored admin-signed membership list for a group (D17).
+    GROUP_GET_RESPONSE(22),
+
+    // Submit a protected group message for storage and fan-out delivery (D17).
+    SEND_GROUP_MESSAGE(23),
+
+    // Confirm that the relay stored a group message for all recipients;
+    // two bytes: deliveredCount (pushed online) and storedCount (queued offline) (D17).
+    SEND_GROUP_ACCEPTED(24),
+
+    // Deliver the original protected group message to one recipient member (D17).
+    DELIVER_GROUP_MESSAGE(25);
 
     // Store the code that belongs to this enum constant.
     // final prevents reassignment after construction.

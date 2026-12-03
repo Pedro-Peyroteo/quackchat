@@ -22,10 +22,14 @@ import java.security.KeyPair;
 import java.security.PublicKey;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
+import java.util.TreeSet;
 
 public class ClientMain {
     // Password source when no interactive terminal is available (decision D4).
@@ -33,9 +37,22 @@ public class ClientMain {
 
     private static final String HELP = """
             Commands:
-              /msg <contact> <text>  send an encrypted, signed message
-              /help                  show this list
-              /quit                  disconnect and exit""";
+              /msg <contact> <text>          send an encrypted, signed message
+              /group create <group> [m ...]  create a group (up to 5 members, you are admin)
+              /group add <group> <member>    add a member to a group (admin only)
+              /group remove <group> <member> remove a member from a group (admin only)
+              /group info <group>            show the verified membership of a group
+              /gmsg <group> <text>           send an encrypted, signed group message
+              /help                          show this list
+              /quit                          disconnect and exit""";
+
+    /**
+     * A fetched, verified group membership together with its original admin-signed bytes.
+     */
+    private record FetchedGroup(
+            GroupMembershipCodec.GroupMembership membership,
+            byte[] signedBytes
+    ) {}
 
     /**
      * Starts as a registered identity and runs an interactive chat (D12).
@@ -80,6 +97,18 @@ public class ClientMain {
     }
 
     /**
+     * Opens the tracked group versions file, saying so when it starts a new one.
+     */
+    private static GroupVersionStore openGroupVersions(Path groupsFile, char[] password)
+            throws IOException, GeneralSecurityException {
+        GroupVersionStore groups = GroupVersionStore.open(groupsFile, password);
+        if (groups.created()) {
+            System.out.println("[*] Started a new group-versions file " + groupsFile);
+        }
+        return groups;
+    }
+
+    /**
      * Runs the client; see {@link #main(String[])}.
      */
     private static void run(String[] args) throws IOException, GeneralSecurityException {
@@ -115,9 +144,12 @@ public class ClientMain {
                 System.out.println("[*] Loaded identity file " + identityFile);
             }
 
-            // Also checked before connecting; a modified file stops the client (D16).
+            // Also checked before connecting; a modified file stops the client (D16, D17).
             Path seenFile = SeenMessages.pathNextTo(identityFile);
+            Path groupsFile = GroupVersionStore.pathNextTo(identityFile);
             SeenMessages seen = returning ? openSeen(seenFile, password) : null;
+            GroupVersionStore groupVersions = returning
+                    ? openGroupVersions(groupsFile, password) : null;
 
             try (Socket conn = new Socket()) {
                 conn.connect(
@@ -142,6 +174,7 @@ public class ClientMain {
                         IdentityStore.save(identityFile, me, password);
                         System.out.println("[*] Saved identity file " + identityFile);
                         seen = openSeen(seenFile, password);
+                        groupVersions = openGroupVersions(groupsFile, password);
                     }
 
                     // Keep the authenticated connection open while waiting for messages.
@@ -152,7 +185,7 @@ public class ClientMain {
 
                     ClientInbox inbox = new ClientInbox(
                             identity, me.encryptionKeys().getPrivate(), trustedRelayKey,
-                            output, seen);
+                            output, seen, groupVersions);
 
                     // From here on, only the link's reader thread reads the connection.
                     RelayLink link = new RelayLink(conn, in, out, inbox, output,
@@ -167,8 +200,9 @@ public class ClientMain {
                     // ends, the main thread returns and the client exits even
                     // if that thread is still waiting for keyboard input.
                     ClientIdentity self = me;
+                    GroupVersionStore trackedGroups = groupVersions;
                     Thread commands = new Thread(
-                            () -> readCommands(link, output, self, trustedRelayKey),
+                            () -> readCommands(link, output, self, trustedRelayKey, trackedGroups),
                             "commands");
                     commands.setDaemon(true);
                     commands.start();
@@ -398,7 +432,8 @@ public class ClientMain {
      * messages until the connection ends or Ctrl+C.
      */
     private static void readCommands(RelayLink link, ChatOutput output,
-                                     ClientIdentity me, PublicKey trustedRelayKey) {
+                                     ClientIdentity me, PublicKey trustedRelayKey,
+                                     GroupVersionStore groupVersions) {
         // Verified encryption keys of contacts, kept for this run only (D12).
         Map<String, PublicKey> contacts = new HashMap<>();
 
@@ -445,12 +480,293 @@ public class ClientMain {
                     }
                 }
 
-                // /help, an incomplete /msg, or anything else.
+                if (line.startsWith("/gmsg ")) {
+                    String[] parts = line.split("\\s+", 3);
+                    if (parts.length == 3) {
+                        try {
+                            sendGroupMessage(link, contacts, groupVersions, me,
+                                    parts[1], parts[2], trustedRelayKey);
+                        } catch (IOException | GeneralSecurityException e) {
+                            System.err.println("[!] " + e.getMessage());
+                        }
+                        continue;
+                    }
+                }
+
+                if (line.startsWith("/group ")) {
+                    if (handleGroupCommand(line, link, groupVersions, me, trustedRelayKey)) {
+                        continue;
+                    }
+                }
+
+                // /help, an incomplete command, or anything else.
                 System.out.println(HELP);
             }
         } catch (IOException e) {
             System.err.println("[!] Could not read input: " + e.getMessage());
         }
+    }
+
+    /**
+     * Dispatches /group subcommands (create, add, remove, info).
+     *
+     * @return true if the syntax matched a /group command (even if it failed),
+     *         or false to print the help text
+     */
+    private static boolean handleGroupCommand(String line, RelayLink link,
+                                              GroupVersionStore groupVersions,
+                                              ClientIdentity me,
+                                              PublicKey trustedRelayKey) {
+        String[] parts = line.split("\\s+");
+        if (parts.length < 3) {
+            return false;
+        }
+
+        String action = parts[1];
+        String groupId = parts[2];
+
+        try {
+            switch (action) {
+                case "create" -> {
+                    TreeSet<String> members = new TreeSet<>();
+                    members.add(me.identity());
+                    for (int i = 3; i < parts.length; i++) {
+                        members.add(parts[i]);
+                    }
+                    createGroup(link, groupVersions, me, groupId, new ArrayList<>(members));
+                    return true;
+                }
+                case "add" -> {
+                    if (parts.length != 4) {
+                        return false;
+                    }
+                    modifyGroupMember(link, groupVersions, me, groupId, parts[3],
+                            true, trustedRelayKey);
+                    return true;
+                }
+                case "remove" -> {
+                    if (parts.length != 4) {
+                        return false;
+                    }
+                    modifyGroupMember(link, groupVersions, me, groupId, parts[3],
+                            false, trustedRelayKey);
+                    return true;
+                }
+                case "info" -> {
+                    if (parts.length != 3) {
+                        return false;
+                    }
+                    FetchedGroup fetched = fetchGroup(link, groupVersions, groupId, trustedRelayKey);
+                    GroupMembershipCodec.GroupMembership m = fetched.membership();
+                    System.out.println("[*] Group " + m.groupId()
+                            + " (v" + m.version() + ", admin: " + m.admin()
+                            + ", members: " + m.members() + ")");
+                    return true;
+                }
+                default -> {
+                    return false;
+                }
+            }
+        } catch (IOException | GeneralSecurityException e) {
+            System.err.println("[!] " + e.getMessage());
+            return true;
+        }
+    }
+
+    /**
+     * Signs version 1 of a new group and submits it to the relay (D17).
+     */
+    private static void createGroup(RelayLink link, GroupVersionStore groupVersions,
+                                    ClientIdentity me, String groupId,
+                                    List<String> members)
+            throws IOException, GeneralSecurityException {
+        byte[] signedMembership = GroupMembershipCodec.sign(
+                groupId, 1, me.identity(), members,
+                me.credential(), me.signingKeys().getPrivate());
+
+        Frame reply = link.request(new Frame(MessageType.GROUP_CREATE, signedMembership));
+        if (reply.type() == MessageType.ERROR) {
+            throw new IOException("Group creation failed: "
+                    + new String(reply.payload(), StandardCharsets.UTF_8));
+        }
+        if (reply.type() != MessageType.GROUP_ACCEPTED) {
+            throw new IOException("Expected a group confirmation");
+        }
+
+        GroupMembershipCodec.GroupMembership created =
+                new GroupMembershipCodec.GroupMembership(groupId, 1, me.identity(), members);
+        groupVersions.record(created);
+
+        System.out.println("[*] Created group " + groupId
+                + " (v1, admin: " + me.identity()
+                + ", members: " + created.members() + ")");
+    }
+
+    /**
+     * Adds or removes one member as the group's admin and submits version + 1 (D17).
+     */
+    private static void modifyGroupMember(RelayLink link, GroupVersionStore groupVersions,
+                                          ClientIdentity me, String groupId,
+                                          String targetMember, boolean add,
+                                          PublicKey trustedRelayKey)
+            throws IOException, GeneralSecurityException {
+        // Validate member name before contacting the relay.
+        DiscoveryCodec.encodeRequest(targetMember);
+
+        FetchedGroup fetched = fetchGroup(link, groupVersions, groupId, trustedRelayKey);
+        GroupMembershipCodec.GroupMembership current = fetched.membership();
+
+        if (!me.identity().equals(current.admin())) {
+            throw new IOException("Only the group admin (" + current.admin()
+                    + ") can modify group " + groupId);
+        }
+
+        TreeSet<String> updatedMembers = new TreeSet<>(current.members());
+        if (add) {
+            if (!updatedMembers.add(targetMember)) {
+                throw new IOException(targetMember + " is already in group " + groupId);
+            }
+            if (updatedMembers.size() > GroupMembershipCodec.MAX_MEMBERS) {
+                throw new IOException("A group can have at most "
+                        + GroupMembershipCodec.MAX_MEMBERS + " members");
+            }
+        } else {
+            if (targetMember.equals(me.identity())) {
+                throw new IOException("The group admin cannot remove themselves");
+            }
+            if (!updatedMembers.remove(targetMember)) {
+                throw new IOException(targetMember + " is not a member of group " + groupId);
+            }
+        }
+
+        long nextVersion = current.version() + 1;
+        List<String> memberList = new ArrayList<>(updatedMembers);
+        byte[] signedUpdate = GroupMembershipCodec.sign(
+                groupId, nextVersion, me.identity(), memberList,
+                me.credential(), me.signingKeys().getPrivate());
+
+        Frame reply = link.request(new Frame(MessageType.GROUP_UPDATE, signedUpdate));
+        if (reply.type() == MessageType.ERROR) {
+            throw new IOException("Group update failed: "
+                    + new String(reply.payload(), StandardCharsets.UTF_8));
+        }
+        if (reply.type() != MessageType.GROUP_ACCEPTED) {
+            throw new IOException("Expected a group confirmation");
+        }
+
+        GroupMembershipCodec.GroupMembership updated =
+                new GroupMembershipCodec.GroupMembership(
+                        groupId, nextVersion, me.identity(), memberList);
+        groupVersions.record(updated);
+
+        if (add) {
+            System.out.println("[*] Added " + targetMember + " to group " + groupId
+                    + " (v" + nextVersion + ", members: " + memberList + ")");
+        } else {
+            System.out.println("[*] Removed " + targetMember + " from group " + groupId
+                    + " (v" + nextVersion + ", members: " + memberList
+                    + "); future messages use fresh keys without " + targetMember);
+        }
+    }
+
+    /**
+     * Fetches the latest admin-signed membership for a group, verifies it against
+     * the trusted relay key and checks that the version has not rolled back (D17).
+     */
+    private static FetchedGroup fetchGroup(RelayLink link, GroupVersionStore groupVersions,
+                                           String groupId, PublicKey trustedRelayKey)
+            throws IOException, GeneralSecurityException {
+        Frame reply = link.request(new Frame(
+                MessageType.GROUP_GET_REQUEST,
+                GroupMembershipCodec.encodeGroupId(groupId)));
+
+        if (reply.type() == MessageType.ERROR) {
+            throw new IOException("Group lookup failed: "
+                    + new String(reply.payload(), StandardCharsets.UTF_8));
+        }
+        if (reply.type() != MessageType.GROUP_GET_RESPONSE) {
+            throw new IOException("Expected a group membership response");
+        }
+
+        GroupMembershipCodec.GroupMembership membership =
+                GroupMembershipCodec.verify(reply.payload(), trustedRelayKey);
+        if (!groupId.equals(membership.groupId())) {
+            throw new IOException("Relay returned a different group");
+        }
+
+        groupVersions.record(membership);
+        return new FetchedGroup(membership, reply.payload());
+    }
+
+    /**
+     * Encrypts a message once with a fresh AES-128 key, wraps it for every other
+     * current member of the group, signs the envelope and submits it to the relay (D17).
+     */
+    private static void sendGroupMessage(RelayLink link, Map<String, PublicKey> contacts,
+                                         GroupVersionStore groupVersions,
+                                         ClientIdentity me, String groupId,
+                                         String messageText, PublicKey trustedRelayKey)
+            throws IOException, GeneralSecurityException {
+        byte[] plaintext = messageText.getBytes(StandardCharsets.UTF_8);
+        if (plaintext.length > GroupMessageCodec.MAX_PLAINTEXT_BYTES) {
+            throw new IOException("Message too long (maximum "
+                    + GroupMessageCodec.MAX_PLAINTEXT_BYTES + " bytes)");
+        }
+
+        FetchedGroup fetched = fetchGroup(link, groupVersions, groupId, trustedRelayKey);
+        GroupMembershipCodec.GroupMembership membership = fetched.membership();
+
+        if (!membership.members().contains(me.identity())) {
+            throw new IOException("You are not a member of group " + groupId);
+        }
+
+        Map<String, PublicKey> recipientKeys = new TreeMap<>();
+        for (String member : membership.members()) {
+            if (member.equals(me.identity())) {
+                continue;
+            }
+            PublicKey memberKey = contacts.get(member);
+            if (memberKey == null) {
+                memberKey = discover(link, member, trustedRelayKey);
+                contacts.put(member, memberKey);
+            }
+            recipientKeys.put(member, memberKey);
+        }
+
+        if (recipientKeys.isEmpty()) {
+            throw new IOException("Group " + groupId + " has no other members");
+        }
+
+        byte[] payload = GroupMessageCodec.protect(
+                groupId,
+                membership.version(),
+                me.identity(),
+                plaintext,
+                me.credential(),
+                fetched.signedBytes(),
+                me.signingKeys().getPrivate(),
+                recipientKeys);
+
+        GroupMessageCodec.Header header =
+                GroupMessageCodec.readRoutingInfo(payload).header();
+
+        Frame sendResult = link.request(new Frame(MessageType.SEND_GROUP_MESSAGE, payload));
+        if (sendResult.type() == MessageType.ERROR) {
+            throw new IOException("Group message not sent: "
+                    + new String(sendResult.payload(), StandardCharsets.UTF_8));
+        }
+        if (sendResult.type() != MessageType.SEND_GROUP_ACCEPTED
+                || sendResult.payload().length != 2) {
+            throw new IOException("Expected a group send confirmation");
+        }
+
+        int delivered = sendResult.payload()[0] & 0xFF;
+        int stored = sendResult.payload()[1] & 0xFF;
+
+        System.out.println("[*] Sent group message " + header.messageId()
+                + " to " + groupId + " (v" + membership.version() + ", "
+                + delivered + " delivered, " + stored + " stored offline, "
+                + payload.length + " bytes)");
     }
 
     /**
