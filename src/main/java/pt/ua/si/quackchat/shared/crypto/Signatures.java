@@ -1,6 +1,8 @@
 package pt.ua.si.quackchat.shared.crypto;
 
 import java.security.*;
+import java.security.interfaces.EdECPublicKey;
+import java.security.spec.NamedParameterSpec;
 import java.security.spec.X509EncodedKeySpec;
 
 
@@ -68,6 +70,20 @@ public final class Signatures {
 
         // Check the received signature against those bytes.
         return verifier.verify(signatureBytes);
+    }
+
+    /**
+     * Enforces that a public key is an Ed25519 public key (decision D18).
+     *
+     * @param key the public key to check
+     * @throws InvalidKeyException if the key is not an Ed25519 public key
+     */
+    public static void validatePublicKey(PublicKey key) throws InvalidKeyException {
+        if (!(key instanceof EdECPublicKey edKey)
+                || !NamedParameterSpec.ED25519.getName()
+                        .equalsIgnoreCase(edKey.getParams().getName())) {
+            throw new InvalidKeyException("Expected an Ed25519 public key");
+        }
     }
 
     /**
