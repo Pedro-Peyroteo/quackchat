@@ -41,7 +41,7 @@ public class ClientMain {
               /group create <group> [m ...]  create a group (up to 5 members, you are admin)
               /group add <group> <member>    add a member to a group (admin only)
               /group remove <group> <member> remove a member from a group (admin only)
-              /group info <group>            show the verified membership of a group
+              /group members <group>         show the verified members of a group
               /gmsg <group> <text>           send an encrypted, signed group message
               /help                          show this list
               /quit                          disconnect and exit""";
@@ -508,7 +508,7 @@ public class ClientMain {
     }
 
     /**
-     * Dispatches /group subcommands (create, add, remove, info).
+     * Dispatches /group subcommands (create, add, remove, members).
      *
      * @return true if the syntax matched a /group command (even if it failed),
      *         or false to print the help text
@@ -552,7 +552,7 @@ public class ClientMain {
                             false, trustedRelayKey);
                     return true;
                 }
-                case "info" -> {
+                case "members" -> {
                     if (parts.length != 3) {
                         return false;
                     }

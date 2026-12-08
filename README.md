@@ -239,7 +239,7 @@ Commands:
 /group create <group> [m ...]  create a group (up to 5 members, you are admin)
 /group add <group> <member>    add a member to a group (admin only)
 /group remove <group> <member> remove a member from a group (admin only)
-/group info <group>            show the verified membership of a group
+/group members <group>         show the verified members of a group
 /gmsg <group> <text>           send an encrypted, signed group message
 /help                          show the commands
 /quit                          disconnect and exit
@@ -283,10 +283,10 @@ To remove a member (admin only):
 
 ```text
 > /group remove clinica carol
-[*] Removed carol from clinica (v2, members: [alice, bob]); future messages use fresh keys without carol
+[*] Removed carol from group clinica (v2, members: [alice, bob]); future messages use fresh keys without carol
 ```
 
-After removal, Carol is rejected on `/group info` and `/gmsg`, and future
+After removal, Carol is rejected on `/group members` and `/gmsg`, and future
 messages from Alice or Bob (even when the admin is offline) use a fresh AES-128
 key wrapped only for `[alice, bob]` so Carol cannot decrypt them. Adding a new
 member (`/group add clinica dave`) advances to v3 without granting access to
