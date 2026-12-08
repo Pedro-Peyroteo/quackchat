@@ -6,7 +6,9 @@ import pt.ua.si.quackchat.shared.protocol.GroupMembershipCodec.GroupMembership;
 import java.io.IOException;
 import java.security.GeneralSecurityException;
 import java.security.PublicKey;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -28,15 +30,23 @@ public final class GroupDirectory {
      * Loads every stored group and re-verifies its admin signature and
      * admin credential against the relay's public key.
      *
+     * An update saves the new list before deleting the old one, so a crash in
+     * between leaves two lists for one group. Both are admin-signed and were
+     * accepted in order, so the higher version is kept and the older record
+     * is deleted, instead of refusing to start.
+     *
      * @param store the opened relay store
      * @param relayPublicKey the relay's credential-signing public key
-     * @throws IOException if a stored group is invalid or duplicated
+     * @throws IOException if a stored group is invalid, or two stored lists of
+     *                     one group disagree on its admin or version
      * @throws GeneralSecurityException if cryptographic verification fails
      */
     public GroupDirectory(RelayStore store, PublicKey relayPublicKey)
             throws IOException, GeneralSecurityException {
         this.store = store;
         this.relayPublicKey = relayPublicKey;
+
+        List<Entry> outdated = new ArrayList<>();
 
         for (RelayStore.StoredRecord record : store.records()) {
             if (record.type() != RelayStore.RecordType.GROUP) {
@@ -47,11 +57,35 @@ public final class GroupDirectory {
                     record.contents(), relayPublicKey);
             String groupId = membership.groupId();
 
-            if (!groupId.equals(record.owner())
-                    || groups.putIfAbsent(groupId, new Entry(
-                            record.id(), membership, record.contents())) != null) {
+            if (!groupId.equals(record.owner())) {
                 throw new IOException("Invalid stored group " + record.id());
             }
+
+            Entry loaded = new Entry(record.id(), membership, record.contents());
+            Entry other = groups.putIfAbsent(groupId, loaded);
+            if (other == null) {
+                continue;
+            }
+
+            // Two lists for one group: only an interrupted update leaves this.
+            if (!other.membership().admin().equals(membership.admin())
+                    || other.membership().version() == membership.version()) {
+                throw new IOException("Invalid stored group " + record.id());
+            }
+
+            if (membership.version() > other.membership().version()) {
+                groups.put(groupId, loaded);
+                outdated.add(other);
+            } else {
+                outdated.add(loaded);
+            }
+        }
+
+        for (Entry stale : outdated) {
+            store.remove(stale.recordId());
+            System.out.println("[*] Deleted an outdated copy of group "
+                    + stale.membership().groupId() + " (v" + stale.membership().version()
+                    + ") left by an interrupted update");
         }
     }
 

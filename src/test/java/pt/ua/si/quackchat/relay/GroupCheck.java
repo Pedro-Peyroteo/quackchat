@@ -274,6 +274,18 @@ public class GroupCheck {
                     restartedQueue.pendingEnvelopes("bob").isEmpty()
                             && restartedQueue.pendingEnvelopes("carol").size() == 1);
 
+            // A crash between saving a new list and deleting the old one leaves
+            // both in the store: the relay keeps the higher version and starts.
+            reopenedStore.add(RelayStore.RecordType.GROUP, "equipa", v3Signed);
+            RelayStore crashedStore = RelayStore.open(storeDir, storePassword);
+            GroupDirectory recovered = new GroupDirectory(crashedStore, relay.getPublic());
+            long storedLists = RelayStore.open(storeDir, storePassword).records().stream()
+                    .filter(r -> r.type() == RelayStore.RecordType.GROUP).count();
+            expect("Interrupted group update keeps the newer list and starts",
+                    recovered.groupCount() == 1
+                            && recovered.find("equipa").version() == 3
+                            && storedLists == 1);
+
             // --- 4. Live end-to-end TCP RelayServer test (including admin offline) ---
             runLiveRelayScenario(workspace.resolve("live-relay"), relay, storePassword);
 
