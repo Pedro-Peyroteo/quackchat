@@ -5,12 +5,13 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.OAEPParameterSpec;
 import javax.crypto.spec.PSource;
 import java.security.*;
+import java.security.interfaces.RSAPublicKey;
 import java.security.spec.MGF1ParameterSpec;
 
 public class KeyEnvelopes {
     // RSA modulus size chosen for approximately 128-bit classical security.
     // Reference: NIST SP 800-57 Part 1 Rev. 5, Table 2.
-    private static final int RSA_KEY_SIZE = 3_072;
+    public static final int RSA_KEY_SIZE = 3_072;
 
     // Use RSA-OAEP to protect AES message keys.
     // ECB is Java's RSA mode name; message content uses AES-GCM.
@@ -49,6 +50,21 @@ public class KeyEnvelopes {
     }
 
     /**
+     * Enforces that a public key is an RSA key with the exact modulus size
+     * required by the protocol ({@value #RSA_KEY_SIZE} bits, decision D18).
+     *
+     * @param key the public key to check
+     * @throws InvalidKeyException if the key is not an RSA-3072 public key
+     */
+    public static void validatePublicKey(PublicKey key) throws InvalidKeyException {
+        if (!(key instanceof RSAPublicKey rsaKey)
+                || rsaKey.getModulus().bitLength() != RSA_KEY_SIZE) {
+            throw new InvalidKeyException(
+                    "Expected an RSA-" + RSA_KEY_SIZE + " public key");
+        }
+    }
+
+    /**
      * Encrypts a message key for its recipient.
      *
      * @param messageKey the AES key used to encrypt the message
@@ -59,6 +75,7 @@ public class KeyEnvelopes {
     public static byte[] wrap(SecretKey messageKey, PublicKey recipientPublicKey)
             throws GeneralSecurityException {
         MessageEncryption.validateKey(messageKey);
+        validatePublicKey(recipientPublicKey);
 
         Cipher cipher = Cipher.getInstance(RSA_TRANSFORMATION);
         cipher.init(Cipher.WRAP_MODE, recipientPublicKey, OAEP_PARAMETERS);
