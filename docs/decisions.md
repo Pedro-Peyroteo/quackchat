@@ -292,6 +292,24 @@ The architecture document condenses these; this file keeps the alternatives and 
   - Any registration or stored credential carrying a non-3072-bit RSA key or non-Ed25519 signing key is rejected immediately.
   - Provisioning a non-Ed25519 certificate in `keys/relay.cer` or `keys/relay.p12` fails with a clear message at start-up.
 
+## D19 — Bounded virtual threads and relay console passwords
+
+- **Date:** 2026-12-10
+- **Decision:**
+  - **Virtual threads with explicit session cap:** `RelayServer` replaces the fixed 8-thread `ThreadPoolExecutor` + 64-slot queue with `Executors.newVirtualThreadPerTaskExecutor()` bounded by a `Semaphore` of `ProtocolConfig.MAX_CONCURRENT_CLIENTS` (64) permits. When all permits are in use, `dispatch` closes the incoming socket immediately instead of queuing it indefinitely.
+  - **Relay password prompts:** `RelayMain` reads `QUACKCHAT_RELAY_KEYSTORE_PASSWORD` and `QUACKCHAT_RELAY_STORE_PASSWORD` from the environment when set (preserving script and IntelliJ runs), and otherwise prompts without echoing via `System.console().readPassword()` when running in a real terminal (matching D4 and D13). `--init-store` checks that `relay-data/` does not already exist before prompting and asks for the new store password twice.
+- **Alternatives:**
+  - Keep the 8-worker platform thread pool with a waiting queue.
+  - Unbounded virtual threads without a concurrency cap.
+  - Keep environment variables as the only password source for the relay.
+- **Why:**
+  - Authenticated sessions keep `soTimeout = 0` while idle waiting for deliveries, so an 8-worker pool capped online users at 8 and left a 9th client hanging silently in the queue until someone disconnected — a trivial availability bottleneck. Virtual threads let dozens of idle TCP sessions run with minimal memory overhead, while the semaphore keeps file-descriptor and memory usage bounded against connection floods.
+  - Failing fast when at capacity is cleaner than letting connections sit unread in a queue until their client connect/read timeout fires.
+  - Interactive console prompts keep relay passwords out of shell environments during terminal runs while remaining 100% compatible with environment variables in IntelliJ or automated scripts.
+- **Consequences:**
+  - Up to 64 clients can now remain connected simultaneously.
+  - In a terminal, operators can start `RelayMain --init-store` and `RelayMain` directly without exporting environment variables first.
+
 ## Open questions
 
 - **A more chat-like interface:** typed text can still be covered by an incoming message (D13). Options from D12: terminal control codes, raw keyboard input with line redrawing, or a Swing window (the only clean fix within JDK-only). Keep it simple; after Entrega 2.

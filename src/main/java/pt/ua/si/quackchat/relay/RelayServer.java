@@ -8,18 +8,19 @@ import java.net.Socket;
 import java.net.SocketException;
 import java.security.PrivateKey;
 import java.util.Objects;
-import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.Semaphore;
 
 /**
- * RelayServer
- * Accepts clients continuously and processes a bounded number of sessions concurrently.
+ * Accepts client TCP connections continuously and serves each session on a
+ * virtual thread, bounded to a maximum number of simultaneous sessions (D19).
  */
 public final class RelayServer implements AutoCloseable {
     private final ServerSocket listener;
-    private final ThreadPoolExecutor workers;
+    private final ExecutorService workers;
+    private final Semaphore sessionPermits;
 
     // Shared relay identity used to sign client credentials.
     private final PrivateKey relaySigningKey;
@@ -36,41 +37,46 @@ public final class RelayServer implements AutoCloseable {
     public RelayServer(int port, PrivateKey relaySigningKey,
                        ClientDirectory directory, MessageQueue queue,
                        GroupDirectory groups) throws IOException {
+        this(port, relaySigningKey, directory, queue, groups,
+                ProtocolConfig.MAX_CONCURRENT_CLIENTS);
+    }
+
+    /**
+     * Package-private constructor allowing tests to configure a smaller
+     * concurrency limit.
+     */
+    RelayServer(int port, PrivateKey relaySigningKey,
+                ClientDirectory directory, MessageQueue queue,
+                GroupDirectory groups, int maxConcurrentClients) throws IOException {
+        if (maxConcurrentClients < 1) {
+            throw new IllegalArgumentException("maxConcurrentClients must be at least 1");
+        }
+
         this.relaySigningKey =
                 Objects.requireNonNull(relaySigningKey, "relaySigningKey");
         this.directory = Objects.requireNonNull(directory, "directory");
         this.queue = Objects.requireNonNull(queue, "queue");
         this.groups = Objects.requireNonNull(groups, "groups");
 
-        listener = new ServerSocket(port);  //  Socket created to listen Server | Wait for new connections
-        workers = new ThreadPoolExecutor(
-                ProtocolConfig.MAX_CLIENT_WORKERS,  // ProtocolConfig.java import (8)
-                ProtocolConfig.MAX_CLIENT_WORKERS,  // ProtocolConfig.java import (8)
-                0L,     //  0 milliseconds - inactive thread period                                 
-                TimeUnit.MILLISECONDS,  //  Keeps 0L in milliseconds
-                new ArrayBlockingQueue<>(ProtocolConfig.MAX_QUEUED_CLIENTS),    //  FIFO queue control
-                new ThreadPoolExecutor.AbortPolicy()    //  Abort when all workers busy
-        );
+        this.listener = new ServerSocket(port);
+        this.workers = Executors.newVirtualThreadPerTaskExecutor();
+        this.sessionPermits = new Semaphore(maxConcurrentClients);
     }
 
-/**
- * 
- * @return Port
- */
-    public int port() {
-        return listener.getLocalPort(); //  gets the Port `listener` is using
-    }
-
-    /*  Establishes Connection with Client */
     /**
-     * 
-     * @throws IOException
+     * Returns the TCP port the relay is listening on.
      */
+    public int port() {
+        return listener.getLocalPort();
+    }
 
+    /**
+     * Accepts and dispatches client connections until the server is closed.
+     */
     public void serve() throws IOException {
         try {
             while (!listener.isClosed()) {
-                Socket client = listener.accept();  //  It runs when client establishes connection
+                Socket client = listener.accept();
                 dispatch(client);
             }
         } catch (SocketException e) {
@@ -78,31 +84,41 @@ public final class RelayServer implements AutoCloseable {
                 throw e;
             }
         } finally {
-            workers.shutdown(); //  if `dispatch(Socket client)` throws RunTimeException
+            workers.shutdown();
         }
     }
 
-    /*  Workers Func */
     /**
-    * When thread pool, and it's queue are full, AbortPolicy runs RejectedExecutionException
-    * @param client
-    */
+     * Starts a virtual thread for the client if below the concurrency limit,
+     * otherwise closes the socket immediately instead of queuing it indefinitely.
+     */
     private void dispatch(Socket client) {
+        if (!sessionPermits.tryAcquire()) {
+            reject(client);
+            return;
+        }
+
         try {
-            workers.execute(() -> handle(client));  //  When worker is avaiable, `execute()` calls `handle(client)`
+            workers.execute(() -> handle(client));
         } catch (RejectedExecutionException e) {
-            System.err.println("[!] Relay is at capacity; rejecting " + client.getRemoteSocketAddress());
-            try {
-                client.close();
-            } catch (IOException closeFailure) {
-                System.err.println("[!] Could not close rejected client: " + closeFailure.getMessage());
-            }
+            sessionPermits.release();
+            reject(client);
+        }
+    }
+
+    private void reject(Socket client) {
+        System.err.println("[!] Relay is at capacity; rejecting "
+                + client.getRemoteSocketAddress());
+        try {
+            client.close();
+        } catch (IOException closeFailure) {
+            System.err.println("[!] Could not close rejected client: "
+                    + closeFailure.getMessage());
         }
     }
 
     /**
-     * Every Client Socket might be accepted
-     * @param client
+     * Runs one client session and always releases its concurrency permit.
      */
     private void handle(Socket client) {
         try (Socket connection = client) {
@@ -115,13 +131,11 @@ public final class RelayServer implements AutoCloseable {
             System.out.println("[*] Client connection ended: " + e.getMessage());
         } catch (IOException e) {
             System.err.println("[!] Client session failed: " + e);
+        } finally {
+            sessionPermits.release();
         }
     }
 
-/**
- * 
- * @see java.lang.AutoCloseable#close()
- */
     @Override
     public void close() throws IOException {
         listener.close();

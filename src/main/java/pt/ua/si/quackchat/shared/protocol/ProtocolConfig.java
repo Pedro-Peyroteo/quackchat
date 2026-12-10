@@ -7,8 +7,9 @@ public final class ProtocolConfig {
 
     public static final int CONNECT_TIMEOUT_MILLIS = 5_000; //  limit to establish relay-client connection (5s)
     public static final int READ_TIMEOUT_MILLIS = 5_000;    //  limit of waiting for received data within an open connection (5s)
-    public static final int MAX_CLIENT_WORKERS = 8;         //  limit of 8 client sections in relay
-    public static final int MAX_QUEUED_CLIENTS = 64;        //  limit of 64 connections waiting for a worker
+
+    // Maximum simultaneous client sessions served by the relay (decision D19).
+    public static final int MAX_CONCURRENT_CLIENTS = 64;
 
     // Number of random bytes in a registration or login challenge.
     public static final int CHALLENGE_BYTES = 32;

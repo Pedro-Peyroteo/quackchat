@@ -79,8 +79,10 @@ The relay needs two passwords:
 - the **store password**, chosen by the operator, from which the relay
   derives the key that encrypts its storage in `relay-data/` (module C).
 
-In the relay terminal, read both without displaying them and make them
-available to the Java process.
+In an interactive terminal, `RelayMain` prompts for these passwords without
+displaying them (and asks twice when creating a new store with `--init-store`).
+Without a terminal (for example in IntelliJ or scripts), set both environment
+variables instead:
 
 **Linux (Bash)**
 

@@ -2,6 +2,7 @@ package pt.ua.si.quackchat.relay;
 
 import pt.ua.si.quackchat.shared.crypto.Signatures;
 import pt.ua.si.quackchat.shared.protocol.ProtocolConfig;
+import java.io.Console;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.FileAlreadyExistsException;
@@ -24,8 +25,9 @@ import java.util.Arrays;
  *   RelayMain --init-store  create an empty relay store, then exit
  *
  * The listening port defaults to {@link ProtocolConfig#DEFAULT_RELAY_PORT}.
- * The keystore password comes from QUACKCHAT_RELAY_KEYSTORE_PASSWORD and
- * the store password from QUACKCHAT_RELAY_STORE_PASSWORD.
+ * Passwords are read from QUACKCHAT_RELAY_KEYSTORE_PASSWORD and
+ * QUACKCHAT_RELAY_STORE_PASSWORD when set, or prompted without echoing on an
+ * interactive terminal (D19).
  */
 public class RelayMain {
     private static final String USAGE =
@@ -71,8 +73,11 @@ public class RelayMain {
 
         int port = args.length == 1 ? parsePort(args[0]) : ProtocolConfig.DEFAULT_RELAY_PORT;
 
-        // Read the local keystore password from the relay's run configuration.
-        char[] password = requiredPassword("QUACKCHAT_RELAY_KEYSTORE_PASSWORD");
+        // Read the local keystore password from env var or interactive console (D19).
+        char[] password = readPassword(
+                "QUACKCHAT_RELAY_KEYSTORE_PASSWORD",
+                "Relay keystore password: ",
+                false);
         PrivateKey relaySigningKey;
         PublicKey relayPublicKey;
 
@@ -126,7 +131,14 @@ public class RelayMain {
      * Creates an empty relay store protected by the operator's password.
      */
     private static void initStore() throws IOException, GeneralSecurityException {
-        char[] password = requiredPassword("QUACKCHAT_RELAY_STORE_PASSWORD");
+        if (Files.exists(STORE_DIRECTORY)) {
+            throw new FileAlreadyExistsException(STORE_DIRECTORY.toString());
+        }
+
+        char[] password = readPassword(
+                "QUACKCHAT_RELAY_STORE_PASSWORD",
+                "New relay store password: ",
+                true);
         try {
             RelayStore.create(STORE_DIRECTORY, password);
         } finally {
@@ -140,7 +152,10 @@ public class RelayMain {
      */
     private static RelayStore openStore()
             throws IOException, GeneralSecurityException {
-        char[] password = requiredPassword("QUACKCHAT_RELAY_STORE_PASSWORD");
+        char[] password = readPassword(
+                "QUACKCHAT_RELAY_STORE_PASSWORD",
+                "Relay store password: ",
+                false);
         RelayStore store;
         try {
             store = RelayStore.open(STORE_DIRECTORY, password);
@@ -159,14 +174,44 @@ public class RelayMain {
     }
 
     /**
-     * Reads a required password from an environment variable.
+     * Reads a required password from an environment variable when configured,
+     * or prompts without echoing when running in an interactive terminal (D19).
      */
-    private static char[] requiredPassword(String variable) {
+    private static char[] readPassword(String variable, String prompt, boolean confirm) {
         String configured = System.getenv(variable);
-        if (configured == null || configured.isEmpty()) {
-            throw new IllegalStateException("Set " + variable + " before starting the relay");
+        if (configured != null && !configured.isEmpty()) {
+            return configured.toCharArray();
         }
-        return configured.toCharArray();
+
+        Console console = System.console();
+        if (console == null || !console.isTerminal()) {
+            throw new IllegalStateException(
+                    "No terminal available; set " + variable + " before starting the relay");
+        }
+
+        char[] password = console.readPassword(prompt);
+        if (password == null) {
+            throw new IllegalStateException("Cancelled");
+        }
+        if (password.length == 0) {
+            throw new IllegalStateException("A password is required");
+        }
+
+        if (confirm) {
+            char[] repeated = console.readPassword("Repeat the password: ");
+            if (repeated == null) {
+                Arrays.fill(password, '\0');
+                throw new IllegalStateException("Cancelled");
+            }
+            boolean same = Arrays.equals(password, repeated);
+            Arrays.fill(repeated, '\0');
+            if (!same) {
+                Arrays.fill(password, '\0');
+                throw new IllegalStateException("Passwords do not match");
+            }
+        }
+
+        return password;
     }
 
     /**
