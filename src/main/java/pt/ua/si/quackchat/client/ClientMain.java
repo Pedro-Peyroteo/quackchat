@@ -42,6 +42,7 @@ public class ClientMain {
               /group add <group> <member>    add a member to a group (admin only)
               /group remove <group> <member> remove a member from a group (admin only)
               /group members <group>         show the verified members of a group
+              /groups                        list the groups you belong to
               /gmsg <group> <text>           send an encrypted, signed group message
               /help                          show this list
               /quit                          disconnect and exit""";
@@ -500,6 +501,15 @@ public class ClientMain {
                     }
                 }
 
+                if (line.equals("/groups")) {
+                    try {
+                        listGroups(link);
+                    } catch (IOException e) {
+                        System.err.println("[!] " + e.getMessage());
+                    }
+                    continue;
+                }
+
                 if (line.startsWith("/group ")) {
                     if (handleGroupCommand(line, link, groupVersions, me, trustedRelayKey)) {
                         continue;
@@ -511,6 +521,31 @@ public class ClientMain {
             }
         } catch (IOException e) {
             System.err.println("[!] Could not read input: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Lists the identifiers of groups the authenticated user belongs to (D20).
+     *
+     * The list is only a directory hint from the relay; viewing members or
+     * sending messages still verifies the admin-signed membership list.
+     */
+    private static void listGroups(RelayLink link) throws IOException {
+        Frame reply = link.request(new Frame(MessageType.GROUP_LIST_REQUEST, new byte[0]));
+        if (reply.type() == MessageType.ERROR) {
+            throw new IOException("Could not list groups: "
+                    + new String(reply.payload(), StandardCharsets.UTF_8));
+        }
+        if (reply.type() != MessageType.GROUP_LIST_RESPONSE) {
+            throw new IOException("Expected a group list response");
+        }
+
+        List<String> groups = GroupMembershipCodec.decodeGroupList(reply.payload());
+        if (groups.isEmpty()) {
+            System.out.println("[*] You do not belong to any groups");
+        } else {
+            System.out.println("[*] Your groups: " + groups
+                    + " (use /group members <group> for verified details)");
         }
     }
 

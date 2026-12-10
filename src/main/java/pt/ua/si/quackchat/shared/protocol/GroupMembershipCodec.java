@@ -43,6 +43,10 @@ public final class GroupMembershipCodec {
     // Group identifiers follow the same length and character rules as identities.
     public static final int MAX_GROUP_ID_BYTES = RegistrationCodec.MAX_IDENTITY_BYTES;
 
+    // Maximum groups returned in a single GROUP_LIST_RESPONSE frame
+    // (4 + 500 * (4 + 64) = 34,004 bytes, well within FrameCodec's 64 KB limit).
+    public static final int MAX_LIST_GROUPS = 500;
+
     // Separates membership signatures from credentials, proofs, acks and messages.
     private static final byte[] CONTEXT =
             "QuackChat:group-membership:v1".getBytes(StandardCharsets.UTF_8);
@@ -102,6 +106,77 @@ public final class GroupMembershipCodec {
      */
     public static String decodeGroupId(byte[] payload) throws IOException {
         return DiscoveryCodec.decodeRequest(payload);
+    }
+
+    /**
+     * Encodes a list of group identifiers in canonical sorted order (D20).
+     *
+     * Layout: Int32 count || count x F(groupId).
+     *
+     * @param groupIds the group identifiers to encode (0 to {@link #MAX_LIST_GROUPS})
+     * @return the encoded GROUP_LIST_RESPONSE payload
+     * @throws IOException if any identifier is invalid, duplicated, or exceeds the limit
+     */
+    public static byte[] encodeGroupList(List<String> groupIds) throws IOException {
+        if (groupIds == null || groupIds.size() > MAX_LIST_GROUPS) {
+            throw new IOException("Invalid group list size");
+        }
+
+        TreeSet<String> sorted = new TreeSet<>();
+        for (String groupId : groupIds) {
+            encodeGroupId(groupId);
+            if (!sorted.add(groupId)) {
+                throw new IOException("Duplicate group in list: " + groupId);
+            }
+        }
+
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(buffer)) {
+            out.writeInt(sorted.size());
+            for (String groupId : sorted) {
+                Fields.write(out, encodeGroupId(groupId), MAX_GROUP_ID_BYTES);
+            }
+        }
+        return buffer.toByteArray();
+    }
+
+    /**
+     * Decodes a GROUP_LIST_RESPONSE payload (D20).
+     *
+     * @param payload the received bytes
+     * @return immutable canonically sorted list of group identifiers
+     * @throws IOException if malformed, out of order, duplicated, or has trailing bytes
+     */
+    public static List<String> decodeGroupList(byte[] payload) throws IOException {
+        int maxBytes = Integer.BYTES
+                + MAX_LIST_GROUPS * (Integer.BYTES + MAX_GROUP_ID_BYTES);
+        if (payload == null || payload.length < Integer.BYTES || payload.length > maxBytes) {
+            throw new IOException("Invalid group list length");
+        }
+
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(payload))) {
+            int count = in.readInt();
+            if (count < 0 || count > MAX_LIST_GROUPS) {
+                throw new IOException("Invalid group list count: " + count);
+            }
+
+            List<String> result = new ArrayList<>(count);
+            String previous = null;
+            for (int i = 0; i < count; i++) {
+                String groupId = decodeGroupId(Fields.read(in, MAX_GROUP_ID_BYTES));
+                if (previous != null && groupId.compareTo(previous) <= 0) {
+                    throw new IOException("Group list is not in canonical unique order");
+                }
+                result.add(groupId);
+                previous = groupId;
+            }
+
+            if (in.read() != -1) {
+                throw new IOException("Unexpected bytes after group list");
+            }
+
+            return Collections.unmodifiableList(result);
+        }
     }
 
     /**

@@ -146,6 +146,7 @@ public final class RelaySession {
                     case GROUP_CREATE -> handleGroupCreate(request);
                     case GROUP_UPDATE -> handleGroupUpdate(request);
                     case GROUP_GET_REQUEST -> handleGroupGet(request);
+                    case GROUP_LIST_REQUEST -> handleGroupList(request);
                     case SEND_GROUP_MESSAGE -> handleSendGroup(request);
                     default -> throw new IOException(
                             "Unexpected message type: " + request.type());
@@ -519,6 +520,25 @@ public final class RelaySession {
         clientConnection.send(new Frame(MessageType.GROUP_GET_RESPONSE, signedBytes));
         System.out.println("[*] Returned group " + groupId + " (v"
                 + membership.version() + ") to " + identity);
+    }
+
+    /**
+     * Returns the sorted identifiers of groups the authenticated identity
+     * currently belongs to (D20). Never reveals groups the caller is not in.
+     */
+    private void handleGroupList(Frame request) throws IOException {
+        requireState(State.AUTHENTICATED, "Authenticate before listing groups");
+
+        if (request.payload().length != 0) {
+            throw new IOException("Expected an empty GROUP_LIST_REQUEST frame");
+        }
+
+        List<String> memberGroups = groups.groupsOf(identity);
+        clientConnection.send(new Frame(
+                MessageType.GROUP_LIST_RESPONSE,
+                GroupMembershipCodec.encodeGroupList(memberGroups)));
+        System.out.println("[*] Returned " + memberGroups.size()
+                + " group(s) to " + identity);
     }
 
     /**

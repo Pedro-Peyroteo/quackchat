@@ -310,6 +310,23 @@ The architecture document condenses these; this file keeps the alternatives and 
   - Up to 64 clients can now remain connected simultaneously.
   - In a terminal, operators can start `RelayMain --init-store` and `RelayMain` directly without exporting environment variables first.
 
+## D20 — Listing a user's groups (`/groups`)
+
+- **Date:** 2026-12-10
+- **Decision:**
+  - **New message types:** `GROUP_LIST_REQUEST` (26, empty payload) and `GROUP_LIST_RESPONSE` (27, `Int32 count || count x F(groupId)` in canonical sorted order, up to 500 groups).
+  - **Relay authorization:** `RelaySession.handleGroupList` requires an authenticated session and returns only the identifiers of groups where the proved identity is currently listed as a member (`GroupDirectory.groupsOf(identity)`). Groups the user does not belong to (including groups they were removed from) are never disclosed.
+  - **Client command:** `/groups` sends `GROUP_LIST_REQUEST`, decodes and validates the canonical sorted list, and displays the group names.
+- **Alternatives:**
+  - Return the full admin-signed `GroupMembership` payload for every group inside `GROUP_LIST_RESPONSE`.
+  - Keep no list command and require users to remember group identifiers.
+- **Why:**
+  - A member added while offline needs a way to discover which groups they belong to without waiting for someone to message first.
+  - Returning identifiers only keeps `GROUP_LIST_RESPONSE` compact (at most ~34 KB for 500 groups, well within the 64 KB frame limit), whereas full signed memberships (~2.5 KB each) would exceed the frame limit past ~25 groups.
+  - The list is strictly a discovery hint: `/group members <group>` and `/gmsg <group> <text>` still fetch and cryptographically verify the admin-signed `GroupMembership` against `keys/relay.cer` and `groups.bin`.
+- **Consequences:**
+  - A malicious relay could omit a group from `/groups` (availability/suppression, already possible on any relay-mediated channel) or invent a name, but cannot make the client trust fake membership or send to unauthorized recipients because `/group members` and `/gmsg` verify the admin signature.
+
 ## Open questions
 
 - **A more chat-like interface:** typed text can still be covered by an incoming message (D13). Options from D12: terminal control codes, raw keyboard input with line redrawing, or a Swing window (the only clean fix within JDK-only). Keep it simple; after Entrega 2.

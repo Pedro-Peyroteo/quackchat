@@ -7,9 +7,11 @@ import java.io.IOException;
 import java.security.GeneralSecurityException;
 import java.security.PublicKey;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeSet;
 
 /**
  * Keeps each group's latest admin-signed membership list, backed by the
@@ -110,6 +112,20 @@ public final class GroupDirectory {
     public synchronized byte[] findSignedBytes(String groupId) {
         Entry entry = groups.get(groupId);
         return entry == null ? null : entry.signedBytes().clone();
+    }
+
+    /**
+     * Returns the identifiers of all groups that {@code member} currently
+     * belongs to, in canonical sorted order (D20).
+     */
+    public synchronized List<String> groupsOf(String member) {
+        TreeSet<String> result = new TreeSet<>();
+        for (Entry entry : groups.values()) {
+            if (entry.membership().members().contains(member)) {
+                result.add(entry.membership().groupId());
+            }
+        }
+        return Collections.unmodifiableList(new ArrayList<>(result));
     }
 
     /**

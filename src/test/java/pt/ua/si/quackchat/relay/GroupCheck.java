@@ -104,6 +104,21 @@ public class GroupCheck {
         rejected("Tampered membership signature rejected",
                 () -> GroupMembershipCodec.verify(tamperedMembership, relay.getPublic()));
 
+        // Group list codec checks (D20).
+        byte[] emptyListBytes = GroupMembershipCodec.encodeGroupList(List.of());
+        expect("Empty group list round trip",
+                GroupMembershipCodec.decodeGroupList(emptyListBytes).isEmpty());
+        byte[] sortedListBytes = GroupMembershipCodec.encodeGroupList(
+                List.of("equipa", "clinica"));
+        expect("Group list sorted canonically",
+                GroupMembershipCodec.decodeGroupList(sortedListBytes)
+                        .equals(List.of("clinica", "equipa")));
+        rejected("Duplicate group in list rejected",
+                () -> GroupMembershipCodec.encodeGroupList(List.of("clinica", "clinica")));
+        byte[] trailingListBytes = Arrays.copyOf(sortedListBytes, sortedListBytes.length + 1);
+        rejected("Group list with trailing bytes rejected",
+                () -> GroupMembershipCodec.decodeGroupList(trailingListBytes));
+
         // --- 2. GroupMessageCodec checks (5 members, removal, addition, tampering) ---
         byte[] v1Signed = GroupMembershipCodec.sign(
                 "equipa", 1, "alice",
@@ -351,6 +366,13 @@ public class GroupCheck {
                 Frame createReply = alice.exchange(new Frame(MessageType.GROUP_CREATE, fisioV1));
                 expect("Live GROUP_CREATE accepted", createReply.type() == MessageType.GROUP_ACCEPTED);
 
+                // Members see the group in GROUP_LIST_REQUEST (D20).
+                Frame bobListV1 = bob.exchange(new Frame(MessageType.GROUP_LIST_REQUEST, new byte[0]));
+                expect("Live GROUP_LIST_REQUEST returns fisio for member Bob",
+                        bobListV1.type() == MessageType.GROUP_LIST_RESPONSE
+                                && GroupMembershipCodec.decodeGroupList(bobListV1.payload())
+                                        .equals(List.of("fisio")));
+
                 // Alice sends M1 while Bob is online and Carol is offline.
                 Map<String, PublicKey> v1Keys = new TreeMap<>();
                 v1Keys.put("bob", bobEncPub);
@@ -404,7 +426,14 @@ public class GroupCheck {
                     byte[] aliceCred = alice.credential;
                     alice.close();
 
-                    // Removed Carol is blocked from querying or sending to the group.
+                    // Removed Carol is blocked from querying, listing or sending to the group.
+                    Frame carolListV2 = carol.exchange(
+                            new Frame(MessageType.GROUP_LIST_REQUEST, new byte[0]));
+                    expect("Removed Carol no longer sees fisio in GROUP_LIST_REQUEST",
+                            carolListV2.type() == MessageType.GROUP_LIST_RESPONSE
+                                    && GroupMembershipCodec.decodeGroupList(carolListV2.payload())
+                                            .isEmpty());
+
                     Frame carolGet = carol.exchange(new Frame(
                             MessageType.GROUP_GET_REQUEST,
                             GroupMembershipCodec.encodeGroupId("fisio")));

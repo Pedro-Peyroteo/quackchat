@@ -78,7 +78,13 @@ public enum MessageType {
     SEND_GROUP_ACCEPTED(24),
 
     // Deliver the original protected group message to one recipient member (D17).
-    DELIVER_GROUP_MESSAGE(25);
+    DELIVER_GROUP_MESSAGE(25),
+
+    // Request the identifiers of groups the authenticated user belongs to; empty payload (D20).
+    GROUP_LIST_REQUEST(26),
+
+    // Return the sorted list of group identifiers the caller belongs to (D20).
+    GROUP_LIST_RESPONSE(27);
 
     // Store the code that belongs to this enum constant.
     // final prevents reassignment after construction.
