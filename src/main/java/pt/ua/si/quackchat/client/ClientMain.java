@@ -232,7 +232,9 @@ public class ClientMain {
                     (X509Certificate) factory.generateCertificate(certificateInput);
 
             certificate.checkValidity();
-            return certificate.getPublicKey();
+            PublicKey key = certificate.getPublicKey();
+            Signatures.validatePublicKey(key);
+            return key;
         }
     }
 
@@ -327,6 +329,11 @@ public class ClientMain {
 
         // Wait for the relay's registration challenge.
         Frame response = FrameCodec.read(in);
+
+        if (response.type() == MessageType.ERROR) {
+            throw new IOException("Registration rejected: "
+                    + new String(response.payload(), StandardCharsets.UTF_8));
+        }
 
         // Validate the response type and the fixed challenge length.
         if (response.type() != MessageType.REGISTER_CHALLENGE

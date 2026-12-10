@@ -274,6 +274,24 @@ The architecture document condenses these; this file keeps the alternatives and 
   - If a group member is offline during a removal and never learns of `v + 1`, a malicious relay could temporarily withhold `v + 1` and accept a `v` message from that member until the member sees `v + 1` (standard asynchronous membership-view limitation without an online consensus service or admin co-sign). Once any member sees `v + 1`, `groups.bin` permanently rejects `v`.
   - Metadata (group identifier, version, member list and who sends to the group) remains visible to the relay while running, and is encrypted at rest in `relay-data/` (D14).
 
+## D18 — Key parameter validation and portable atomic writes
+
+- **Date:** 2026-12-08
+- **Decision:**
+  - **Enforce RSA-3072 on registration and wrapping:** `KeyEnvelopes.validatePublicKey` requires an `RSAPublicKey` with an exact 3,072-bit modulus. `RegistrationCodec` calls it on both encode and decode (which also covers `CredentialCodec.verify`), and `KeyEnvelopes.wrap` calls it before wrapping.
+  - **Enforce Ed25519 on signing and relay keys:** `Signatures.validatePublicKey` requires an `EdECPublicKey` on the `Ed25519` curve. Called in `RegistrationCodec`, `ClientMain.loadTrustedRelayKey` and `RelayMain`.
+  - **Portable atomic replacements:** `RelayStore.writeAtomically`, `SeenMessages.save` and `GroupVersionStore.save` pass both `StandardCopyOption.ATOMIC_MOVE` and `StandardCopyOption.REPLACE_EXISTING` when replacing an existing file (`index.bin`, `seen.bin`, `groups.bin`). `IdentityStore.save` keeps `ATOMIC_MOVE` without `REPLACE_EXISTING` because identity files are never overwritten (D11).
+  - **Surface early registration errors:** `ClientMain.register` checks for `MessageType.ERROR` right after `REGISTER_REQUEST` before expecting `REGISTER_CHALLENGE`, matching `login`.
+- **Alternatives:**
+  - Validate RSA key size only when wrapping a message key (`MessageCodec.protect`).
+  - Leave `Files.move` with `ATOMIC_MOVE` only.
+- **Why:**
+  - Accepting a weak or wrong-size RSA key (for example 1024-bit or 4096-bit) at registration would let the relay issue a credential that later fails for every sender trying to wrap a 384-byte RSA-3072 envelope, or downgrade encryption strength. Rejecting it at registration (and on credential verification) keeps the invariant enforced at the boundary.
+  - In the Java NIO specification, replacing an existing target with `ATOMIC_MOVE` alone is platform-dependent; adding `REPLACE_EXISTING` makes updates behave consistently across Windows, Linux and macOS.
+- **Consequences:**
+  - Any registration or stored credential carrying a non-3072-bit RSA key or non-Ed25519 signing key is rejected immediately.
+  - Provisioning a non-Ed25519 certificate in `keys/relay.cer` or `keys/relay.p12` fails with a clear message at start-up.
+
 ## Open questions
 
 - **A more chat-like interface:** typed text can still be covered by an incoming message (D13). Options from D12: terminal control codes, raw keyboard input with line redrawing, or a Swing window (the only clean fix within JDK-only). Keep it simple; after Entrega 2.

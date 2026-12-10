@@ -523,7 +523,8 @@ public final class RelayStore {
         // Temporary files live outside records/, which must match the index.
         Path temporary = directory.resolve(target.getFileName() + ".tmp");
         Files.write(temporary, bytes);
-        Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE);
+        Files.move(temporary, target,
+                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
 
     /**

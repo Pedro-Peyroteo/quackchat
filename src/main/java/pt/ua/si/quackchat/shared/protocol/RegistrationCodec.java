@@ -1,5 +1,6 @@
 package pt.ua.si.quackchat.shared.protocol;
 
+import pt.ua.si.quackchat.shared.crypto.KeyEnvelopes;
 import pt.ua.si.quackchat.shared.crypto.Signatures;
 
 import java.io.*;
@@ -39,6 +40,14 @@ public class RegistrationCodec {
         // Restrict identities to the characters defined by the protocol.
         if (!request.identity().matches("[A-Za-z0-9_-]+")) {
             throw new IOException("Identity must contain letters, digits, underscores or hyphens");
+        }
+
+        // Enforce the protocol key algorithms and RSA modulus size before encoding (D18).
+        try {
+            Signatures.validatePublicKey(request.signingPublicKey());
+            KeyEnvelopes.validatePublicKey(request.encryptionPublicKey());
+        } catch (GeneralSecurityException e) {
+            throw new IOException(e.getMessage(), e);
         }
 
         // Convert the identity and public keys into their byte representation.
@@ -92,13 +101,15 @@ public class RegistrationCodec {
                 throw new IOException("Unexpected bytes after registration request");
             }
 
-            // Reconstruct the Ed25519 key using the existing helper.
+            // Reconstruct the Ed25519 key and enforce its exact curve.
             PublicKey signingPublicKey = Signatures.decodePublicKey(signingKeyBytes);
+            Signatures.validatePublicKey(signingPublicKey);
 
-            // Instantiate a factory and reconstruct the RSA public key.
+            // Reconstruct the RSA key and enforce the 3072-bit modulus size (D18).
             KeyFactory keyFactory = KeyFactory.getInstance("RSA");
             X509EncodedKeySpec keySpec = new X509EncodedKeySpec(encryptionKeyBytes);
             PublicKey encryptionPublicKey = keyFactory.generatePublic(keySpec);
+            KeyEnvelopes.validatePublicKey(encryptionPublicKey);
 
             // Collect the encoded fields in the registration request record.
             return new RegisterRequest(identity, signingPublicKey, encryptionPublicKey);

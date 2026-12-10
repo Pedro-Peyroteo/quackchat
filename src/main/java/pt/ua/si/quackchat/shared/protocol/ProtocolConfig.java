@@ -1,7 +1,5 @@
 package pt.ua.si.quackchat.shared.protocol;
 
-import java.security.SecureRandom;
-
 /** Protocol Configuration */
 public final class ProtocolConfig {
     public static final String DEFAULT_RELAY_HOST = "localhost";

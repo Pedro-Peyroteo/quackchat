@@ -1,5 +1,6 @@
 package pt.ua.si.quackchat.relay;
 
+import pt.ua.si.quackchat.shared.crypto.Signatures;
 import pt.ua.si.quackchat.shared.protocol.ProtocolConfig;
 import java.io.IOException;
 import java.io.InputStream;
@@ -99,6 +100,7 @@ public class RelayMain {
 
             relaySigningKey = privateKey;
             relayPublicKey = certificate.getPublicKey();
+            Signatures.validatePublicKey(relayPublicKey);
         } finally {
             // Clear the temporary password character array.
             Arrays.fill(password, '\0');
