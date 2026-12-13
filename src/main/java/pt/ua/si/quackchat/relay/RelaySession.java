@@ -78,6 +78,7 @@ public final class RelaySession {
     private PublicKey pendingLoginKey;
 
     // The challenge in progress, timed with a monotonic clock.
+    private final long challengeTimeoutMillis;
     private byte[] pendingChallenge;
     private long pendingChallengeIssuedAtNanos;
 
@@ -86,12 +87,13 @@ public final class RelaySession {
 
     private RelaySession(Socket conn, PrivateKey relaySigningKey,
                          ClientDirectory directory, MessageQueue queue,
-                         GroupDirectory groups) {
+                         GroupDirectory groups, long challengeTimeoutMillis) {
         this.conn = conn;
         this.relaySigningKey = relaySigningKey;
         this.directory = directory;
         this.queue = queue;
         this.groups = groups;
+        this.challengeTimeoutMillis = challengeTimeoutMillis;
     }
 
     /**
@@ -115,7 +117,20 @@ public final class RelaySession {
                               ClientDirectory directory, MessageQueue queue,
                               GroupDirectory groups)
             throws IOException {
-        new RelaySession(conn, relaySigningKey, directory, queue, groups).run();
+        handle(conn, relaySigningKey, directory, queue, groups,
+                ProtocolConfig.CHALLENGE_TIMEOUT_MILLIS);
+    }
+
+    /**
+     * Package-private entry point allowing tests to configure a shorter
+     * challenge expiration window without waiting 30 seconds.
+     */
+    static void handle(Socket conn, PrivateKey relaySigningKey,
+                       ClientDirectory directory, MessageQueue queue,
+                       GroupDirectory groups, long challengeTimeoutMillis)
+            throws IOException {
+        new RelaySession(conn, relaySigningKey, directory, queue, groups,
+                challengeTimeoutMillis).run();
     }
 
     /**
@@ -714,8 +729,7 @@ public final class RelaySession {
 
         // Reject an old challenge even if other frames kept the connection active.
         long ageNanos = System.nanoTime() - pendingChallengeIssuedAtNanos;
-        if (ageNanos >= TimeUnit.MILLISECONDS.toNanos(
-                ProtocolConfig.CHALLENGE_TIMEOUT_MILLIS)) {
+        if (ageNanos >= TimeUnit.MILLISECONDS.toNanos(challengeTimeoutMillis)) {
             throw new IOException("Challenge expired");
         }
 

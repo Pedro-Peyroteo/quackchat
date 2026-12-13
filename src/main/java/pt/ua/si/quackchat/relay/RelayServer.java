@@ -34,22 +34,30 @@ public final class RelayServer implements AutoCloseable {
     // Admin-signed group membership lists.
     private final GroupDirectory groups;
 
+    // Maximum age of a registration or login challenge before expiration.
+    private final long challengeTimeoutMillis;
+
     public RelayServer(int port, PrivateKey relaySigningKey,
                        ClientDirectory directory, MessageQueue queue,
                        GroupDirectory groups) throws IOException {
         this(port, relaySigningKey, directory, queue, groups,
-                ProtocolConfig.MAX_CONCURRENT_CLIENTS);
+                ProtocolConfig.MAX_CONCURRENT_CLIENTS,
+                ProtocolConfig.CHALLENGE_TIMEOUT_MILLIS);
     }
 
     /**
-     * Package-private constructor allowing tests to configure a smaller
-     * concurrency limit.
+     * Package-private constructor allowing tests to configure smaller
+     * concurrency and challenge-expiration limits.
      */
     RelayServer(int port, PrivateKey relaySigningKey,
                 ClientDirectory directory, MessageQueue queue,
-                GroupDirectory groups, int maxConcurrentClients) throws IOException {
+                GroupDirectory groups, int maxConcurrentClients,
+                long challengeTimeoutMillis) throws IOException {
         if (maxConcurrentClients < 1) {
             throw new IllegalArgumentException("maxConcurrentClients must be at least 1");
+        }
+        if (challengeTimeoutMillis < 1) {
+            throw new IllegalArgumentException("challengeTimeoutMillis must be at least 1");
         }
 
         this.relaySigningKey =
@@ -57,6 +65,7 @@ public final class RelayServer implements AutoCloseable {
         this.directory = Objects.requireNonNull(directory, "directory");
         this.queue = Objects.requireNonNull(queue, "queue");
         this.groups = Objects.requireNonNull(groups, "groups");
+        this.challengeTimeoutMillis = challengeTimeoutMillis;
 
         this.listener = new ServerSocket(port);
         this.workers = Executors.newVirtualThreadPerTaskExecutor();
@@ -123,7 +132,8 @@ public final class RelayServer implements AutoCloseable {
     private void handle(Socket client) {
         try (Socket connection = client) {
             System.out.println("[*] Client connected: " + connection.getRemoteSocketAddress());
-            RelaySession.handle(connection, relaySigningKey, directory, queue, groups);
+            RelaySession.handle(connection, relaySigningKey, directory, queue, groups,
+                    challengeTimeoutMillis);
             // Reached only when the session ended without an exception.
             System.out.println("[*] Client disconnected: " + connection.getRemoteSocketAddress());
         } catch (SocketException e) {

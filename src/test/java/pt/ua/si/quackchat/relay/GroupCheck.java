@@ -206,6 +206,36 @@ public class GroupCheck {
                         && new String(daveM3.plaintext(), StandardCharsets.UTF_8)
                                 .equals("Bem-vindo Dave!"));
 
+        // Re-addition check: Carol is re-added at v4 (alice, bob, carol, dave).
+        // Carol can decrypt M1 (before removal) and M4 (after re-addition),
+        // but still cannot decrypt M2 or M3 sent while she was removed.
+        byte[] v4Signed = GroupMembershipCodec.sign(
+                "equipa", 4, "alice",
+                List.of("alice", "bob", "carol", "dave"),
+                alice.credential(), alice.signingKeys().getPrivate());
+        byte[] msg4 = GroupMessageCodec.protect(
+                "equipa", 4, "alice",
+                "Bem-vinda de volta Carol!".getBytes(StandardCharsets.UTF_8),
+                alice.credential(), v4Signed,
+                alice.signingKeys().getPrivate(),
+                Map.of(
+                        "bob", bob.encryptionKeys().getPublic(),
+                        "carol", carol.encryptionKeys().getPublic(),
+                        "dave", dave.encryptionKeys().getPublic()
+                ));
+        OpenedGroupMessage carolM4 = GroupMessageCodec.open(
+                msg4, "carol", carol.encryptionKeys().getPrivate(), relay.getPublic());
+        expect("Re-added Carol decrypts post-rejoin M4",
+                carolM4.header().membershipVersion() == 4
+                        && new String(carolM4.plaintext(), StandardCharsets.UTF_8)
+                                .equals("Bem-vinda de volta Carol!"));
+        rejected("Re-added Carol still cannot decrypt M2 sent while removed",
+                () -> GroupMessageCodec.open(
+                        msg2, "carol", carol.encryptionKeys().getPrivate(), relay.getPublic()));
+        rejected("Re-added Carol still cannot decrypt M3 sent while removed",
+                () -> GroupMessageCodec.open(
+                        msg3, "carol", carol.encryptionKeys().getPrivate(), relay.getPublic()));
+
         // Tampering checks on group message.
         byte[] tamperedSig = msg3.clone();
         tamperedSig[tamperedSig.length - 1] ^= 0x01;
@@ -300,6 +330,19 @@ public class GroupCheck {
                     recovered.groupCount() == 1
                             && recovered.find("equipa").version() == 3
                             && storedLists == 1);
+
+            // Offline tampering of a stored GROUP record on disk is detected at start-up.
+            String groupRecordId = crashedStore.records().stream()
+                    .filter(r -> r.type() == RelayStore.RecordType.GROUP)
+                    .findFirst()
+                    .orElseThrow()
+                    .id();
+            Path groupRecordFile = storeDir.resolve("records").resolve(groupRecordId + ".bin");
+            byte[] groupDiskBytes = Files.readAllBytes(groupRecordFile);
+            groupDiskBytes[groupDiskBytes.length - 1] ^= 0x01;
+            Files.write(groupRecordFile, groupDiskBytes);
+            rejected("Offline tampering of stored GROUP record detected on reopen",
+                    () -> RelayStore.open(storeDir, storePassword));
 
             // --- 4. Live end-to-end TCP RelayServer test (including admin offline) ---
             runLiveRelayScenario(workspace.resolve("live-relay"), relay, storePassword);

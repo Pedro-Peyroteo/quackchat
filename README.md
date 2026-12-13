@@ -481,12 +481,14 @@ mvn test-compile
 ```bash
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.shared.crypto.SignaturesCheck
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.shared.crypto.PasswordEncryptionCheck
+java -cp target/classes:target/test-classes pt.ua.si.quackchat.shared.protocol.MessageCodecCheck
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.client.IdentityStoreCheck
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.relay.RelayStoreCheck
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.relay.MessageQueueCheck
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.client.SeenMessagesCheck
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.client.GroupVersionStoreCheck
 java -cp target/classes:target/test-classes pt.ua.si.quackchat.relay.GroupCheck
+java -cp target/classes:target/test-classes pt.ua.si.quackchat.relay.AuthAndSessionCheck
 ```
 
 **Windows (PowerShell)**
@@ -496,12 +498,14 @@ On Windows the classpath separator is `;`, and the classpath must be quoted.
 ```powershell
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.shared.crypto.SignaturesCheck
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.shared.crypto.PasswordEncryptionCheck
+java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.shared.protocol.MessageCodecCheck
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.client.IdentityStoreCheck
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.relay.RelayStoreCheck
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.relay.MessageQueueCheck
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.client.SeenMessagesCheck
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.client.GroupVersionStoreCheck
 java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.relay.GroupCheck
+java -cp "target/classes;target/test-classes" pt.ua.si.quackchat.relay.AuthAndSessionCheck
 ```
 
 `SeenMessagesCheck` fills the list to its 10,000-message limit, so it takes
@@ -512,15 +516,65 @@ about 20 seconds.
   acknowledged. After restarting, the relay delivered it again; Bob's client
   rejected it as a duplicate and acknowledged it. An edited `seen.bin` stops
   the client before it connects; a deleted one is replaced by an empty list.
-
-Not yet exercised:
-
-- Modified-message rejection end to end.
-- Expired-challenge rejection.
+- Direct message tampering, key enforcement and session security:
+  `MessageCodecCheck` verifies direct-message tampering (signature, ciphertext,
+  GCM tag, header/AAD, trailing bytes, wrong recipient/key/relay) and rejects
+  weak RSA-2048 and non-Ed25519 keys (D18). `AuthAndSessionCheck` exercises
+  invalid/duplicate registration proofs, expired registration and login
+  challenges, wrong-key login, newest-wins session replacement, offline queue
+  authorization, in-transit tampering and the virtual-thread concurrency cap
+  (D19) end to end over TCP.
+- Group conversations (module B): `GroupCheck` and `GroupVersionStoreCheck`
+  verify the 5-member limit, single-encryption / multi-envelope delivery,
+  post-removal secrecy, pre-join secrecy, re-addition secrecy, `/groups`
+  listing (D20), offline delivery with independent ACKs, sending while the
+  admin is offline, interrupted update recovery, offline tampering of stored
+  `GROUP` records, and client-side membership rollback rejection.
 
 On Ubuntu under WSL, we verified the Bash steps for creating the key directory,
 exporting the relay password, and quoting the demo message. The full build and
 two-client demo on Linux with JDK 25 and Maven are pending verification.
+
+---
+
+## Clinic demonstration walkthrough (Grupo 6)
+
+Reproducible end-to-end scenario matching the physiotherapy clinic context
+(covers the core protocol plus modules A, B and C):
+
+1. **Start the relay (Terminal 1):** initialize `relay-data/` once with
+   `RelayMain --init-store`, then run `RelayMain`.
+2. **Register clinic staff (Module A — Terminals 2, 3, 4):** start three
+   clients (`dr_silva`, `fisio_ana`, `secretaria`). Each proves possession of
+   its Ed25519 key over a fresh challenge, verifies the relay-signed credential
+   with `keys/relay.cer`, and saves its encrypted `identity.bin`.
+3. **Direct messaging + offline queue + authorization:**
+   - Stop `secretaria` (`/quit`).
+   - From `dr_silva`, send `/msg secretaria Confirmar agenda das 15h`
+     (stored in encrypted `relay-data/`).
+   - Restart the relay (Ctrl+C, then `RelayMain`) — registrations and the
+     stored message survive.
+   - Reconnect `secretaria` (login via challenge-response) — the queued message
+     is delivered, verified, decrypted and deleted only after `secretaria`'s
+     signed `ACK_MESSAGE`.
+4. **Group conversations (Module B):**
+   - From `dr_silva`: `/group create equipa_clinica fisio_ana secretaria`
+   - From `fisio_ana`: `/groups` and `/group members equipa_clinica`
+   - From `dr_silva`: `/gmsg equipa_clinica Sessão de equipa às 18h`
+     (encrypted once with AES-128-GCM, wrapped individually for `fisio_ana` and
+     `secretaria`, verified by both).
+   - From `dr_silva`: `/group remove equipa_clinica secretaria`, then `/quit`
+     (admin is now offline).
+   - From `secretaria`: `/groups` (empty), `/group members equipa_clinica` and
+     `/gmsg equipa_clinica teste` (both rejected).
+   - From `fisio_ana`: `/gmsg equipa_clinica Plano atualizado sem a secretaria`
+     (succeeds even with admin `dr_silva` offline; uses a fresh AES-128 key
+     without an envelope for `secretaria`).
+   - Reconnect `dr_silva`: receives `fisio_ana`'s v2 group message.
+5. **Offline tampering detection (Module C):**
+   - Stop the relay, flip 1 byte in any `relay-data/records/*.bin` file (see
+     the commands above), and start `RelayMain` again — the relay refuses to
+     start and reports the tampered record.
 
 ---
 
